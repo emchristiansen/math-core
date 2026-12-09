@@ -9,7 +9,7 @@ use mathml_renderer::symbol;
 use crate::commands::{get_operator_from_unicode, is_math_symbol_block};
 use crate::environments::Env;
 use crate::error::{GetUnwrap, LatexErrKind, LatexError};
-use crate::token::{EndToken, Mode, PrimeKind, Span, TokSpan, Token};
+use crate::token::{EndToken, Mode, Operator, PrimeKind, Span, TokSpan, Token};
 
 /// Lexer
 ///
@@ -171,8 +171,8 @@ impl<'source> Lexer<'source> {
                     LatexErrKind::DisallowedChar(ch),
                 )));
             }
-            ' ' => Token::Letter(symbol::NO_BREAK_SPACE.into(), Mode::MathOrText),
-            '"' => Token::Letter(symbol::RIGHT_DOUBLE_QUOTATION_MARK.into(), Mode::MathOrText),
+            ' ' => Token::Letter(symbol::NO_BREAK_SPACE, Mode::MathOrText),
+            '"' => Token::Letter(symbol::RIGHT_DOUBLE_QUOTATION_MARK, Mode::MathOrText),
             // In a custom command, `#` is used to denote a parameter. We always lex it as such
             // and leave it to the consumer of the tokens to decide whether a parameter is
             // allowed in that position.
@@ -211,34 +211,54 @@ impl<'source> Lexer<'source> {
             }
             '$' => Token::Dollar,
             '&' => Token::NewColumn,
-            '\'' => Token::MathOrTextMode(&Token::Prime(PrimeKind::Single), '’'),
-            '<' => Token::MathOrTextMode(&Token::Relation(symbol::LESS_THAN_SIGN), '<'),
-            '>' => Token::MathOrTextMode(&Token::Relation(symbol::GREATER_THAN_SIGN), '>'),
+            '\'' => Token::MathOrTextMode(
+                &Token::Prime(PrimeKind::Single),
+                symbol::RIGHT_SINGLE_QUOTATION_MARK,
+            ),
+            '<' => {
+                Token::MathOrTextMode(&Token::Operator(Operator::Rel(symbol::LESS_THAN_SIGN)), '<')
+            }
+            '>' => Token::MathOrTextMode(
+                &Token::Operator(Operator::Rel(symbol::GREATER_THAN_SIGN)),
+                '>',
+            ),
             '[' => Token::SquareBracketOpen,
             ']' => Token::SquareBracketClose,
-            '^' => Token::Circumflex,
-            '_' => Token::Underscore,
-            '`' => Token::Letter(symbol::LEFT_SINGLE_QUOTATION_MARK.into(), Mode::MathOrText),
+            '^' => Token::Superscript,
+            '_' => Token::Subscript,
+            '`' => Token::Letter(symbol::LEFT_SINGLE_QUOTATION_MARK, Mode::MathOrText),
             '{' => Token::GroupBegin,
             '}' => Token::GroupEnd,
             '~' => Token::NonBreakingSpace,
-            '!' => Token::MathOrTextMode(&Token::Close(symbol::EXCLAMATION_MARK), '!'),
-            '(' => Token::MathOrTextMode(&Token::Open(symbol::LEFT_PARENTHESIS), '('),
-            ')' => Token::MathOrTextMode(&Token::Close(symbol::RIGHT_PARENTHESIS), ')'),
+            '!' => Token::MathOrTextMode(
+                &Token::Operator(Operator::Close(symbol::EXCLAMATION_MARK)),
+                '!',
+            ),
+            '(' => Token::MathOrTextMode(
+                &Token::Operator(Operator::Open(symbol::LEFT_PARENTHESIS)),
+                '(',
+            ),
+            ')' => Token::MathOrTextMode(
+                &Token::Operator(Operator::Close(symbol::RIGHT_PARENTHESIS)),
+                ')',
+            ),
             '*' => Token::MathOrTextMode(
-                &const { Token::ForceBinaryOp(symbol::ASTERISK_OPERATOR.as_op()) },
+                &const { Token::Operator(Operator::ForceBin(symbol::ASTERISK_OPERATOR.as_op())) },
                 '*',
             ),
-            '+' => Token::MathOrTextMode(&Token::BinaryOp(symbol::PLUS_SIGN), '+'),
-            ',' => Token::MathOrTextMode(&Token::Punctuation(symbol::COMMA), ','),
-            '-' => Token::MathOrTextMode(&Token::BinaryOp(symbol::MINUS_SIGN), '-'),
-            '/' => Token::MathOrTextMode(&Token::Ord(symbol::SOLIDUS), '/'),
-            ':' => {
-                Token::MathOrTextMode(&const { Token::ForceRelation(symbol::COLON.as_op()) }, ':')
+            '+' => Token::MathOrTextMode(&Token::Operator(Operator::Bin(symbol::PLUS_SIGN)), '+'),
+            ',' => Token::MathOrTextMode(&Token::Operator(Operator::Punct(symbol::COMMA)), ','),
+            '-' => Token::MathOrTextMode(&Token::Operator(Operator::Bin(symbol::MINUS_SIGN)), '-'),
+            '/' => Token::MathOrTextMode(&Token::Operator(Operator::Ord(symbol::SOLIDUS)), '/'),
+            ':' => Token::MathOrTextMode(
+                &const { Token::Operator(Operator::ForceRel(symbol::COLON.as_op())) },
+                ':',
+            ),
+            ';' => Token::MathOrTextMode(&Token::Operator(Operator::Punct(symbol::SEMICOLON)), ';'),
+            '=' => Token::MathOrTextMode(&Token::Operator(Operator::Rel(symbol::EQUALS_SIGN)), '='),
+            '|' => {
+                Token::MathOrTextMode(&Token::Operator(Operator::Ord(symbol::VERTICAL_LINE)), '|')
             }
-            ';' => Token::MathOrTextMode(&Token::Punctuation(symbol::SEMICOLON), ';'),
-            '=' => Token::MathOrTextMode(&Token::Relation(symbol::EQUALS_SIGN), '='),
-            '|' => Token::MathOrTextMode(&Token::Ord(symbol::VERTICAL_LINE), '|'),
             '\\' => {
                 let (cmd_string, end) = self.read_command();
                 let span = Span::new(loc, end);
@@ -248,12 +268,21 @@ impl<'source> Lexer<'source> {
             }
             c if c.is_ascii_digit() => Token::Digit(c),
             // fast path to avoid expensive lookup below
-            c if c.is_ascii_alphabetic() => Token::Letter(c.into(), Mode::MathOrText),
+            c if c.is_ascii_alphabetic() => Token::Letter(c, Mode::MathOrText),
             c if let Some(tok) = get_operator_from_unicode(c) => tok,
             // Characters from the Unicode blocks that are dedicated to math symbols are only
             // accepted if we know how to handle them; the rest is valid in text mode only.
             c if is_math_symbol_block(c) => Token::UnsupportedUnicodeMath(c),
-            c => Token::Letter(c.into(), Mode::MathOrText),
+            // Upper-case Greek letters typed directly behave like the commands for them, e.g.
+            // `\Gamma`: they are upright, and they are affected by math alphabets like `\mathbf`.
+            // (U+03A2 is unassigned, so it's excluded.)
+            c @ ('\u{0391}'..='\u{03A1}' | '\u{03A3}'..='\u{03A9}') => {
+                Token::UprightLetter(c, Mode::MathOrText)
+            }
+            // The rest of the Greek block behaves like the commands for those letters, e.g.
+            // `\alpha` or `\varGamma`, which aren't affected by math alphabets like `\mathbf`.
+            c @ '\u{0370}'..='\u{03FF}' => Token::Symbol(c.into(), Mode::MathOrText),
+            c => Token::Letter(c, Mode::MathOrText),
         };
         Ok(LexerOutput::Token(TokSpan::new(tok, span)))
     }
@@ -328,18 +357,23 @@ enum EnvMarker {
 
 pub(crate) fn recover_limited_ascii(tok: Token) -> Option<char> {
     match tok {
-        Token::Letter(ch, _)
-            if let Some(c) = ch.try_as_char()
-                && (c.is_ascii_alphabetic() || matches!(c, '.' | '?' | '@')) =>
-        {
-            Some(c)
-        }
-        Token::Digit(ch) | Token::MathOrTextMode(_, ch)
-            if ch.is_ascii() && !matches!(ch, '&' | '{' | '}') =>
-        {
-            Some(ch)
-        }
+        Token::Letter(c, _) if c.is_ascii_alphabetic() || matches!(c, '.' | '?' | '@') => Some(c),
+        Token::Digit(ch) => Some(ch),
+        Token::MathOrTextMode(_, ch) if ch.is_ascii() && !matches!(ch, '&' | '{' | '}') => Some(ch),
+        Token::MathOrTextMode(
+            Token::Prime(PrimeKind::Single),
+            symbol::RIGHT_SINGLE_QUOTATION_MARK,
+        ) => Some('\''),
         Token::Whitespace => Some(' '),
+        // Only `~` produces a bare `NonBreakingSpace`; commands like `\nobreakspace` wrap it
+        // in `MathOrTextMode` with a non-ASCII character, so they are not recovered here.
+        Token::NonBreakingSpace => Some('~'),
+        Token::Dollar => Some('$'),
+        Token::NewColumn => Some('&'),
+        Token::SquareBracketOpen => Some('['),
+        Token::SquareBracketClose => Some(']'),
+        Token::Superscript => Some('^'),
+        Token::Subscript => Some('_'),
         _ => None,
     }
 }
@@ -492,7 +526,7 @@ mod tests {
 
     #[test]
     fn test_recover_limited_ascii() {
-        let input = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,-*:| ";
+        let input = " !$&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_abcdefghijklmnopqrstuvwxyz|~";
         let mut lexer = Lexer::new(input);
 
         let mut output = String::new();
@@ -509,5 +543,53 @@ mod tests {
             }
         }
         assert_eq!(input, output);
+    }
+
+    #[test]
+    fn test_rejected_limited_ascii() {
+        // verify that these characters are not recovered by `recover_limited_ascii`
+        let test_cases = [
+            // control character
+            "\u{007F}",
+            // non-ASCII characters
+            "\u{0080}",
+            "\u{00A0}",
+            "\u{00FF}",
+            // reserved characters
+            "{",
+            "}",
+            "#1",
+            "%",
+            // escaped ASCII characters
+            r"\&",
+            r"\{",
+            r"\}",
+            r"\>",
+            r"\^",
+            r"\_",
+            r"\$",
+            r"\%",
+            r"\!",
+            r"\|",
+            // Unicode characters that resembles `'`
+            "′",
+            // commands for non-breaking spaces, which must not be recovered as `~`
+            r"\ ",
+            r"\nobreakspace",
+            r"\space",
+        ];
+
+        let parser_cfg = crate::ParserConfig::default();
+        for input in test_cases {
+            let mut lexer = Lexer::new(input);
+            let tok = match lexer.next_token().expect("Failed to get next token") {
+                LexerOutput::Token(tokspan) => tokspan.into_token(),
+                LexerOutput::CommandName(name, _) => {
+                    crate::commands::resolve_builtin_cmd(&parser_cfg, name)
+                        .unwrap_or_else(|| panic!("Failed to resolve command: {}", name))
+                }
+            };
+            std::assert_matches!(recover_limited_ascii(tok), None, "Input: {:?}", input);
+        }
     }
 }

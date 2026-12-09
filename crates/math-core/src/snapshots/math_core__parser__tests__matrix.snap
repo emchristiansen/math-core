@@ -14,17 +14,33 @@ expression: "\\begin{pmatrix} x \\\\ y \\end{pmatrix}"
         right: None,
       ),
       Table(
-        align: Centered,
-        style: Some(Text),
-        border_top: None,
-        content: [
-          IdentifierChar("x", Default),
-          RowSeparator(
+        kind: Inline(
+          align: Centered,
+          style: Some(Text),
+        ),
+        rows: [
+          TableRow(
             label_info: None,
             border_top: None,
+            border_bottom: None,
             shove: None,
+            cells: [
+              [
+                IdentifierChar("x", Default),
+              ],
+            ],
           ),
-          IdentifierChar("y", Default),
+          TableRow(
+            label_info: None,
+            border_top: None,
+            border_bottom: None,
+            shove: None,
+            cells: [
+              [
+                IdentifierChar("y", Default),
+              ],
+            ],
+          ),
         ],
       ),
       Operator(

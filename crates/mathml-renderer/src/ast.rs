@@ -1,7 +1,6 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 use core::fmt::Write;
-use core::num::NonZeroU16;
 
 use bitflags::bitflags;
 use kstring::KString;
@@ -18,8 +17,7 @@ use crate::itoa::append_u8_as_hex;
 use crate::length::{Length, LengthSet, LengthUnit, LengthValue};
 use crate::symbol::{self, MathMLOperator};
 use crate::table::{
-    Alignment, ArraySpec, BORDER_TOP_DASHED, BORDER_TOP_SOLID, ColumnAlignment, ColumnGenerator,
-    LineType, RIGHT_ALIGN, RowLabelInfo,
+    AlignmentType, ArraySpec, LineType, RIGHT_ALIGN, RowContext, RowLabelInfo, TableKind, TableRow,
 };
 use crate::{
     attribute::{
@@ -37,6 +35,8 @@ use crate::{
 pub struct AHref<'arena> {
     pub href: &'arena str,
     pub text: &'arena str,
+    pub text_style: Option<HtmlTextStyle>,
+    pub text_size: Option<HtmlTextSize>,
 }
 
 /// A single sub/sup pair in [`Node::Multiscripts`].
@@ -154,41 +154,16 @@ pub enum Node<'arena> {
     /// `<mtext><a href="...">...</a></mtext>`.
     /// The link and text get HTML-escaped.
     EqRef(&'arena str),
-    /// `<mtable>...</mtable>` for matrices and similar constructs
+    /// `<mtable>...</mtable>` for matrices, equation arrays and similar constructs
     Table {
-        align: Alignment,
-        style: Option<Style>,
-        /// A line above the first row, from a `\hline`/`\hdashline` at the start of the
-        /// environment.
-        border_top: Option<LineType>,
-        content: &'arena [&'arena Node<'arena>],
+        kind: TableKind,
+        rows: &'arena [TableRow<'arena>],
     },
-    /// `<mtable>...</mtable>` for equation arrays like the `align` environment
-    EquationArray {
-        align: Alignment,
-        last_row_info: Option<&'arena RowLabelInfo<'arena>>,
-        content: &'arena [&'arena Node<'arena>],
-    },
-    /// `<mtable>...</mtable>` for the `multline` environment
-    MultLine {
-        num_rows: NonZeroU16,
-        initial_shove: Option<ColumnAlignment>,
-        last_row_info: Option<&'arena RowLabelInfo<'arena>>,
-        content: &'arena [&'arena Node<'arena>],
-    },
-    /// `<mtable>...</mtable>` for arrays
+    /// `<mtable>...</mtable>` for arrays, which have a custom column specification
     Array {
         style: Option<Style>,
         array_spec: &'arena ArraySpec<'arena>,
-        content: &'arena [&'arena Node<'arena>],
-    },
-    /// `<mtd>...</mtd>`
-    ColumnSeparator,
-    /// `<mtr>...</mtr>`
-    RowSeparator {
-        label_info: Option<&'arena RowLabelInfo<'arena>>,
-        border_top: Option<LineType>,
-        shove: Option<ColumnAlignment>,
+        rows: &'arena [TableRow<'arena>],
     },
     /// `<menclose>...</menclose>`
     Enclose {
@@ -263,6 +238,8 @@ pub struct Emitter<'state> {
     css_classes: &'state CssClassNames,
     indentation: Indentation,
     warnings: Warnings,
+    /// Whether an equation reference has been emitted (even if unresolved).
+    has_references: bool,
     id_prefix: &'state str,
 }
 
@@ -280,6 +257,7 @@ impl<'state> Emitter<'state> {
             css_classes,
             indentation,
             warnings: Warnings::new(),
+            has_references: false,
             id_prefix,
         }
     }
@@ -365,30 +343,9 @@ impl<'state> Emitter<'state> {
                 text_size,
                 text: letters,
             } => {
-                write!(self.s, "<mtext")?;
-                if let Some(size) = text_size {
-                    write!(self.s, " style=\"font-size:{}\"", <&str>::from(size))?;
-                }
-                let (open, close) = match text_style {
-                    None => ("", ""),
-                    Some(HtmlTextStyle::Bold) => ("<b>", "</b>"),
-                    Some(HtmlTextStyle::Italic) => ("<i>", "</i>"),
-                    Some(HtmlTextStyle::BoldItalic) => ("<b><i>", "</i></b>"),
-                    Some(HtmlTextStyle::Emphasis) => ("<em>", "</em>"),
-                    Some(HtmlTextStyle::Typewriter) => ("<code>", "</code>"),
-                    Some(HtmlTextStyle::SmallCaps) => {
-                        ("<span style=\"font-variant-caps: small-caps\">", "</span>")
-                    }
-                    Some(HtmlTextStyle::SansSerif) => {
-                        ("<span class=\"math-core-sans-serif-font\">", "</span>")
-                    }
-                    Some(HtmlTextStyle::Serif) => {
-                        ("<span class=\"math-core-serif-font\">", "</span>")
-                    }
-                    Some(HtmlTextStyle::Strikethrough) => ("<s>", "</s>"),
-                    Some(HtmlTextStyle::Underline) => ("<u>", "</u>"),
-                };
-                write!(self.s, ">{open}{}{close}</mtext>", EscapeHtml(letters))?;
+                self.write_mtext_open(text_size)?;
+                let (open, close) = html_text_style_tags(text_style);
+                write!(self.s, "{open}{}{close}</mtext>", EscapeHtml(letters))?;
             }
             Node::Space(space) => {
                 write!(self.s, "<mspace ")?;
@@ -620,103 +577,62 @@ impl<'state> Emitter<'state> {
                 self.emit(node, child_indent)?;
                 writeln_indent!(self, base_indent, "</mphantom>");
             }
-            Node::Table {
-                content,
-                align,
+            Node::Table { kind, rows } => {
+                const FULL_WIDTH_MTABLE: &str =
+                    r#"<mtable displaystyle="true" scriptlevel="0" style="width: 100%">"#;
+                let (align, numbering_cols) = match kind {
+                    TableKind::Inline { align, style } => {
+                        write!(self.s, "<mtable")?;
+                        if let Some(style) = style {
+                            write!(self.s, "{}", <&str>::from(style))?;
+                        }
+                        write!(self.s, ">")?;
+                        (AlignmentType::Predefined(align), None)
+                    }
+                    TableKind::EquationArray(align) => {
+                        write!(self.s, "{FULL_WIDTH_MTABLE}")?;
+                        (AlignmentType::Predefined(align), Some(NumberColums::Wide))
+                    }
+                    TableKind::MultLine => {
+                        write!(self.s, "{FULL_WIDTH_MTABLE}")?;
+                        (
+                            AlignmentType::MultLine(rows.len()),
+                            Some(NumberColums::Narrow),
+                        )
+                    }
+                };
+                self.emit_table(base_indent, child_indent, rows, align, numbering_cols)?;
+            }
+            Node::Array {
                 style,
-                border_top,
+                rows,
+                array_spec,
             } => {
-                let mtd_opening = ColumnGenerator::new_predefined(align);
-
                 write!(self.s, "<mtable")?;
-                // A leading `\hline`/`\hdashline` becomes a border on the table itself.
-                match border_top {
-                    Some(LineType::Solid) => write!(self.s, " style=\"{BORDER_TOP_SOLID}\"")?,
-                    Some(LineType::Dashed) => write!(self.s, " style=\"{BORDER_TOP_DASHED}\"")?,
+                // `border_left` comes from a leading `|`/`:` in the column specification.
+                match array_spec.border_left {
+                    Some(LineType::Solid) => {
+                        write!(self.s, " style=\"border-left: 0.05em solid currentcolor;\"")?;
+                    }
+                    Some(LineType::Dashed) => {
+                        write!(
+                            self.s,
+                            " style=\"border-left: 0.05em dashed currentcolor;\""
+                        )?;
+                    }
                     None => (),
                 }
                 if let Some(style) = style {
                     write!(self.s, "{}", <&str>::from(style))?;
                 }
                 write!(self.s, ">")?;
-                self.emit_table(base_indent, child_indent, content, mtd_opening, None, None)?;
-            }
-            ref node @ (Node::EquationArray {
-                last_row_info,
-                content,
-                ..
-            }
-            | Node::MultLine {
-                last_row_info,
-                content,
-                ..
-            }) => {
-                let (mtd_opening, numbering_cols) = match *node {
-                    Node::EquationArray { align, .. } => {
-                        (ColumnGenerator::new_predefined(align), NumberColums::Wide)
-                    }
-                    Node::MultLine {
-                        num_rows,
-                        initial_shove,
-                        ..
-                    } => (
-                        ColumnGenerator::new_multline(num_rows, initial_shove),
-                        NumberColums::Narrow,
-                    ),
-                    _ => unreachable!(),
-                };
-
-                write!(
-                    &mut self.s,
-                    r#"<mtable displaystyle="true" scriptlevel="0" style="width: 100%">"#
-                )?;
                 self.emit_table(
                     base_indent,
                     child_indent,
-                    content,
-                    mtd_opening,
-                    Some(numbering_cols),
-                    last_row_info,
+                    rows,
+                    AlignmentType::Custom(array_spec),
+                    None,
                 )?;
-            }
-            Node::Array {
-                style,
-                content,
-                array_spec,
-            } => {
-                let mtd_opening = ColumnGenerator::new_custom(array_spec);
-                write!(self.s, "<mtable")?;
-                // `border_left` (from a leading `|`/`:`) and `border_top` (from a leading
-                // `\hline`/`\hdashline`) both go into a single `style` attribute on the table.
-                if array_spec.border_left.is_some() || array_spec.border_top.is_some() {
-                    write!(self.s, " style=\"")?;
-                    match array_spec.border_left {
-                        Some(LineType::Solid) => {
-                            write!(self.s, "border-left: 0.05em solid currentcolor;")?;
-                        }
-                        Some(LineType::Dashed) => {
-                            write!(self.s, "border-left: 0.05em dashed currentcolor;")?;
-                        }
-                        None => (),
-                    }
-                    match array_spec.border_top {
-                        Some(LineType::Solid) => write!(self.s, "{BORDER_TOP_SOLID}")?,
-                        Some(LineType::Dashed) => write!(self.s, "{BORDER_TOP_DASHED}")?,
-                        None => (),
-                    }
-                    write!(self.s, "\"")?;
-                }
-                if let Some(style) = style {
-                    write!(self.s, "{}", <&str>::from(style))?;
-                }
-                write!(self.s, ">")?;
-                self.emit_table(base_indent, child_indent, content, mtd_opening, None, None)?;
-            }
-            Node::RowSeparator { .. } | Node::ColumnSeparator => {
-                // This should only appear in tables where it is handled in `emit_table`.
-                if cfg!(debug_assertions) {
-                    panic!("ColumnSeparator node should be handled in emit_table");
-                }
             }
             Node::Enclose { content, notation } => {
                 write!(self.s, "<menclose notation=\"")?;
@@ -777,15 +693,23 @@ impl<'state> Emitter<'state> {
                 }
                 writeln_indent!(self, base_indent, "</menclose>");
             }
-            Node::AHref(&AHref { href, text }) => {
+            Node::AHref(&AHref {
+                href,
+                text,
+                text_style,
+                text_size,
+            }) => {
+                self.write_mtext_open(text_size)?;
+                let (open, close) = html_text_style_tags(text_style);
                 write!(
                     self.s,
-                    r#"<mtext><a href="{}">{}</a></mtext>"#,
+                    r#"<a href="{}">{open}{}{close}</a></mtext>"#,
                     EscapeHtml(href),
                     EscapeHtml(text)
                 )?;
             }
             Node::EqRef(label) => {
+                self.has_references = true;
                 let tag: &str = match self.label_map.get(label) {
                     Some(tag) => tag,
                     None => {
@@ -813,14 +737,14 @@ impl<'state> Emitter<'state> {
         Ok(())
     }
 
+    /// Emit the rows of a table (`<mtr>` and `<mtd>` elements) and the closing `</mtable>`.
     fn emit_table(
         &mut self,
         base_indent: usize,
         child_indent: usize,
-        content: &[&Node<'_>],
-        mut col_gen: ColumnGenerator,
+        rows: &[TableRow<'_>],
+        align: AlignmentType<'_>,
         numbering_cols: Option<NumberColums>,
-        last_row_info: Option<&RowLabelInfo>,
     ) -> Result<(), core::fmt::Error> {
         let child_indent2 = if base_indent > 0 {
             child_indent.saturating_add(1)
@@ -832,64 +756,48 @@ impl<'state> Emitter<'state> {
         } else {
             0
         };
-        writeln_indent!(self, child_indent, "<mtr>");
-        if let Some(numbering_cols) = numbering_cols {
-            numbering_cols.initial_dummy_column(&mut self.s, child_indent2, self.indentation)?;
-        }
-        col_gen.write_next_mtd(&mut self.s, child_indent2, self.indentation)?;
-        for node in content {
-            match **node {
-                Node::ColumnSeparator => {
-                    writeln_indent!(self, child_indent2, "</mtd>");
-                    col_gen.write_next_mtd(&mut self.s, child_indent2, self.indentation)?;
-                }
-                Node::RowSeparator {
-                    label_info,
-                    border_top,
-                    shove,
-                } => {
-                    writeln_indent!(self, child_indent2, "</mtd>");
-                    if let Some(numbering_cols) = numbering_cols {
-                        write_equation_num(
-                            &mut self.s,
-                            child_indent2,
-                            child_indent3,
-                            label_info,
-                            numbering_cols,
-                            self.indentation,
-                            self.id_prefix,
-                        )?;
-                    }
-                    writeln_indent!(self, child_indent, "</mtr>");
-                    writeln_indent!(self, child_indent, "<mtr>");
-                    if let Some(numbering_cols) = numbering_cols {
-                        numbering_cols.initial_dummy_column(
-                            &mut self.s,
-                            child_indent2,
-                            self.indentation,
-                        )?;
-                    }
-                    col_gen.start_new_row(border_top, shove);
-                    col_gen.write_next_mtd(&mut self.s, child_indent2, self.indentation)?;
-                }
-                _ => {
+        // Rows can have fewer cells than others. Fill them up with empty cells, so that row
+        // borders and equation numbers span the whole table.
+        let num_columns = rows.iter().map(|row| row.cells.len()).max().unwrap_or(0);
+        for (row_idx, row) in rows.iter().enumerate() {
+            writeln_indent!(self, child_indent, "<mtr>");
+            if let Some(numbering_cols) = numbering_cols {
+                numbering_cols.initial_dummy_column(
+                    &mut self.s,
+                    child_indent2,
+                    self.indentation,
+                )?;
+            }
+            let row_context = RowContext::new(row_idx, row, child_indent2, self.indentation);
+            let mut column_idx = 0;
+            let padding = core::iter::repeat_n(&[][..], num_columns - row.cells.len());
+            for (cell_idx, cell) in row.cells.iter().copied().chain(padding).enumerate() {
+                new_line_and_indent(&mut self.s, child_indent2, self.indentation);
+                column_idx = align.write_mtd(
+                    &mut self.s,
+                    &row_context,
+                    column_idx,
+                    cell_idx + 1 == num_columns,
+                )?;
+                for node in cell {
                     self.emit(node, child_indent3)?;
                 }
+                writeln_indent!(self, child_indent2, "</mtd>");
             }
+            align.write_trailing_lines(&mut self.s, &row_context, column_idx)?;
+            if let Some(numbering_cols) = numbering_cols {
+                write_equation_num(
+                    &mut self.s,
+                    child_indent2,
+                    child_indent3,
+                    row.label_info.as_ref(),
+                    numbering_cols,
+                    self.indentation,
+                    self.id_prefix,
+                )?;
+            }
+            writeln_indent!(self, child_indent, "</mtr>");
         }
-        writeln_indent!(self, child_indent2, "</mtd>");
-        if let Some(numbering_cols) = numbering_cols {
-            write_equation_num(
-                &mut self.s,
-                child_indent2,
-                child_indent3,
-                last_row_info,
-                numbering_cols,
-                self.indentation,
-                self.id_prefix,
-            )?;
-        }
-        writeln_indent!(self, child_indent, "</mtr>");
         writeln_indent!(self, base_indent, "</mtable>");
         Ok(())
     }
@@ -902,6 +810,41 @@ impl<'state> Emitter<'state> {
     #[must_use]
     pub fn warnings(&self) -> Warnings {
         self.warnings
+    }
+
+    /// Whether the output emitted so far contains a reference to an equation, which means that
+    /// it depends on the label map and has to be emitted again when that map changes.
+    #[must_use]
+    pub fn has_references(&self) -> bool {
+        self.has_references
+    }
+
+    /// Write the opening `<mtext>` tag, including the font size if there is one.
+    fn write_mtext_open(&mut self, text_size: Option<HtmlTextSize>) -> core::fmt::Result {
+        write!(self.s, "<mtext")?;
+        if let Some(size) = text_size {
+            write!(self.s, " style=\"font-size:{}\"", <&str>::from(size))?;
+        }
+        write!(self.s, ">")
+    }
+}
+
+/// The HTML tags that open and close a run of text in the given style.
+fn html_text_style_tags(text_style: Option<HtmlTextStyle>) -> (&'static str, &'static str) {
+    match text_style {
+        None => ("", ""),
+        Some(HtmlTextStyle::Bold) => ("<b>", "</b>"),
+        Some(HtmlTextStyle::Italic) => ("<i>", "</i>"),
+        Some(HtmlTextStyle::BoldItalic) => ("<b><i>", "</i></b>"),
+        Some(HtmlTextStyle::Emphasis) => ("<em>", "</em>"),
+        Some(HtmlTextStyle::Typewriter) => ("<code>", "</code>"),
+        Some(HtmlTextStyle::SmallCaps) => {
+            ("<span style=\"font-variant-caps: small-caps\">", "</span>")
+        }
+        Some(HtmlTextStyle::SansSerif) => ("<span class=\"math-core-sans-serif-font\">", "</span>"),
+        Some(HtmlTextStyle::Serif) => ("<span class=\"math-core-serif-font\">", "</span>"),
+        Some(HtmlTextStyle::Strikethrough) => ("<s>", "</s>"),
+        Some(HtmlTextStyle::Underline) => ("<u>", "</u>"),
     }
 }
 
@@ -1014,6 +957,13 @@ pub struct Warnings {
     inner: InnerWarnings,
 }
 
+impl Default for Warnings {
+    /// No warnings.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Warnings {
     fn new() -> Self {
         Self {
@@ -1049,8 +999,19 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::super::symbol;
-    use super::super::table::{ColumnAlignment, ColumnSpecEntry, EquationTag};
+    use super::super::table::{Alignment, ColumnAlignment, ColumnSpecEntry, EquationTag};
     use super::*;
+
+    /// A row of a table without any label, border or shove.
+    const fn plain_row<'a>(cells: &'a [&'a [&'a Node<'a>]]) -> TableRow<'a> {
+        TableRow {
+            label_info: None,
+            border_top: None,
+            border_bottom: None,
+            shove: None,
+            cells,
+        }
+    }
 
     const WORD: usize = std::mem::size_of::<usize>();
 
@@ -1553,6 +1514,19 @@ mod tests {
     }
 
     #[test]
+    fn render_ahref() {
+        assert_eq!(
+            render(&Node::AHref(&AHref {
+                href: "https://example.com/?a=1&b=2",
+                text: "https://example.com/?a=1&b=2",
+                text_style: Some(HtmlTextStyle::Typewriter),
+                text_size: Some(HtmlTextSize::Size120),
+            })),
+            "<mtext style=\"font-size:120%\"><a href=\"https://example.com/?a=1&amp;b=2\"><code>https://example.com/?a=1&amp;b=2</code></a></mtext>"
+        );
+    }
+
+    #[test]
     fn render_text() {
         assert_eq!(
             render(&Node::Text {
@@ -1566,74 +1540,145 @@ mod tests {
 
     #[test]
     fn render_table() {
-        let nodes = [
-            &Node::Number("1"),
-            &Node::ColumnSeparator,
-            &Node::Number("2"),
-            &Node::RowSeparator {
-                label_info: None,
-                border_top: None,
-                shove: None,
-            },
-            &Node::Number("3"),
-            &Node::ColumnSeparator,
-            &Node::Number("4"),
+        let rows = [
+            plain_row(&[&[&Node::Number("1")], &[&Node::Number("2")]]),
+            plain_row(&[&[&Node::Number("3")], &[&Node::Number("4")]]),
         ];
 
         assert_eq!(
             render(&Node::Table {
-                content: &nodes,
-                align: Alignment::Centered,
-                style: None,
-                border_top: None,
+                kind: TableKind::Inline {
+                    align: Alignment::Centered,
+                    style: None,
+                },
+                rows: &rows,
             }),
             "<mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr><mtr><mtd><mn>3</mn></mtd><mtd><mn>4</mn></mtd></mtr></mtable>"
         );
     }
 
     #[test]
+    fn render_table_with_incomplete_row() {
+        // Rows may have different numbers of cells. Shorter rows are filled up with empty cells.
+        // A cell may also hold several nodes.
+        let rows = [
+            plain_row(&[
+                &[&Node::Number("1")],
+                &[&Node::Number("2"), &Node::Number("3")],
+            ]),
+            plain_row(&[&[&Node::Number("4")]]),
+            plain_row(&[&[]]),
+        ];
+
+        assert_eq!(
+            render(&Node::Table {
+                kind: TableKind::Inline {
+                    align: Alignment::Centered,
+                    style: None,
+                },
+                rows: &rows,
+            }),
+            "<mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn><mn>3</mn></mtd></mtr><mtr><mtd><mn>4</mn></mtd><mtd></mtd></mtr><mtr><mtd></mtd><mtd></mtd></mtr></mtable>"
+        );
+    }
+
+    #[test]
+    fn render_array_with_incomplete_row() {
+        // The cells that fill up a short row get the row's top border and the column lines.
+        let rows = [
+            plain_row(&[&[&Node::Number("1")], &[&Node::Number("2")]]),
+            TableRow {
+                label_info: None,
+                border_top: Some(LineType::Solid),
+                border_bottom: None,
+                shove: None,
+                cells: &[&[&Node::Number("3")]],
+            },
+        ];
+        assert_eq!(
+            render(&Node::Array {
+                style: None,
+                rows: &rows,
+                array_spec: &ArraySpec {
+                    border_left: None,
+                    is_sub: false,
+                    column_spec: &[
+                        ColumnSpecEntry::WithContent {
+                            alignment: ColumnAlignment::Centered,
+                            border_right: None
+                        },
+                        ColumnSpecEntry::OnlyLine(LineType::Solid),
+                        ColumnSpecEntry::WithContent {
+                            alignment: ColumnAlignment::Centered,
+                            border_right: Some(LineType::Dashed)
+                        },
+                    ],
+                },
+            }),
+            "<mtable><mtr><mtd style=\"padding-left: 0.5em;\"><mn>1</mn></mtd><mtd style=\"border-right: 0.05em solid currentcolor;padding-left: 0.1em;padding-right: 0.1em;\"></mtd><mtd style=\"border-right: 0.05em dashed currentcolor;padding-right: 0.5em;\"><mn>2</mn></mtd></mtr><mtr><mtd style=\"border-top: 0.05em solid currentcolor;padding-left: 0.5em;\"><mn>3</mn></mtd><mtd style=\"border-top: 0.05em solid currentcolor;border-right: 0.05em solid currentcolor;padding-left: 0.1em;padding-right: 0.1em;\"></mtd><mtd style=\"border-top: 0.05em solid currentcolor;border-right: 0.05em dashed currentcolor;padding-right: 0.5em;\"></mtd></mtr></mtable>"
+        );
+    }
+
+    #[test]
+    fn render_empty_table() {
+        assert_eq!(
+            render(&Node::Table {
+                kind: TableKind::Inline {
+                    align: Alignment::Centered,
+                    style: None,
+                },
+                rows: &[],
+            }),
+            "<mtable></mtable>"
+        );
+    }
+
+    #[test]
     fn render_equation_array() {
-        let nodes = [
-            &Node::Number("1"),
-            &Node::ColumnSeparator,
-            &Node::Number("2"),
-            &Node::RowSeparator {
-                label_info: Some(&RowLabelInfo {
+        let first_row = TableRow {
+            label_info: Some(RowLabelInfo {
+                tag: EquationTag {
+                    text: "1",
+                    parenthesized: true,
+                },
+                link_target: None,
+            }),
+            border_top: None,
+            border_bottom: None,
+            shove: None,
+            cells: &[&[&Node::Number("1")], &[&Node::Number("2")]],
+        };
+        let last_cells: &[&[&Node]] = &[&[&Node::Number("3")], &[&Node::Number("4")]];
+
+        let rows_with_tag = [
+            first_row,
+            TableRow {
+                label_info: Some(RowLabelInfo {
                     tag: EquationTag {
-                        text: "1",
+                        text: "2",
                         parenthesized: true,
                     },
                     link_target: None,
                 }),
                 border_top: None,
+                border_bottom: None,
                 shove: None,
+                cells: last_cells,
             },
-            &Node::Number("3"),
-            &Node::ColumnSeparator,
-            &Node::Number("4"),
         ];
-
-        let info_with_tag = RowLabelInfo {
-            tag: EquationTag {
-                text: "2",
-                parenthesized: true,
-            },
-            link_target: None,
-        };
         assert_eq!(
-            render(&Node::EquationArray {
-                content: &nodes,
-                align: Alignment::Centered,
-                last_row_info: Some(&info_with_tag),
+            render(&Node::Table {
+                kind: TableKind::EquationArray(Alignment::Centered),
+                rows: &rows_with_tag,
             }),
             "<mtable displaystyle=\"true\" scriptlevel=\"0\" style=\"width: 100%\"><mtr><mtd style=\"width: 50%\"></mtd><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd><mtd style=\"width: 50%;text-align: right;justify-items: end;\"><mtext>(1)</mtext></mtd></mtr><mtr><mtd style=\"width: 50%\"></mtd><mtd><mn>3</mn></mtd><mtd><mn>4</mn></mtd><mtd style=\"width: 50%;text-align: right;justify-items: end;\"><mtext>(2)</mtext></mtd></mtr></mtable>"
         );
 
+        let rows_without_tag = [first_row, plain_row(last_cells)];
         assert_eq!(
-            render(&Node::EquationArray {
-                content: &nodes,
-                align: Alignment::Centered,
-                last_row_info: None,
+            render(&Node::Table {
+                kind: TableKind::EquationArray(Alignment::Centered),
+                rows: &rows_without_tag,
             }),
             "<mtable displaystyle=\"true\" scriptlevel=\"0\" style=\"width: 100%\"><mtr><mtd style=\"width: 50%\"></mtd><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd><mtd style=\"width: 50%;text-align: right;justify-items: end;\"><mtext>(1)</mtext></mtd></mtr><mtr><mtd style=\"width: 50%\"></mtd><mtd><mn>3</mn></mtd><mtd><mn>4</mn></mtd><mtd style=\"width: 50%\"></mtd></mtr></mtable>"
         );
@@ -1641,75 +1686,106 @@ mod tests {
 
     #[test]
     fn render_equation_array_with_link_target() {
-        let nodes = [
-            &Node::Number("1"),
-            &Node::ColumnSeparator,
-            &Node::Number("2"),
-            &Node::RowSeparator {
-                label_info: Some(&RowLabelInfo {
+        let first_row = TableRow {
+            label_info: Some(RowLabelInfo {
+                tag: EquationTag {
+                    text: "1",
+                    parenthesized: true,
+                },
+                link_target: Some("eq:1"),
+            }),
+            border_top: None,
+            border_bottom: None,
+            shove: None,
+            cells: &[&[&Node::Number("1")], &[&Node::Number("2")]],
+        };
+        let last_cells: &[&[&Node]] = &[&[&Node::Number("3")], &[&Node::Number("4")]];
+
+        let rows_with_tag = [
+            first_row,
+            TableRow {
+                label_info: Some(RowLabelInfo {
                     tag: EquationTag {
-                        text: "1",
+                        text: "2",
                         parenthesized: true,
                     },
-                    link_target: Some("eq:1"),
+                    link_target: Some("eq:2"),
                 }),
                 border_top: None,
+                border_bottom: None,
                 shove: None,
+                cells: last_cells,
             },
-            &Node::Number("3"),
-            &Node::ColumnSeparator,
-            &Node::Number("4"),
         ];
-
-        let info_with_tag = RowLabelInfo {
-            tag: EquationTag {
-                text: "2",
-                parenthesized: true,
-            },
-            link_target: Some("eq:2"),
-        };
         assert_eq!(
-            render(&Node::EquationArray {
-                content: &nodes,
-                align: Alignment::Centered,
-                last_row_info: Some(&info_with_tag),
+            render(&Node::Table {
+                kind: TableKind::EquationArray(Alignment::Centered),
+                rows: &rows_with_tag,
             }),
             "<mtable displaystyle=\"true\" scriptlevel=\"0\" style=\"width: 100%\"><mtr><mtd style=\"width: 50%\"></mtd><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd><mtd style=\"width: 50%;text-align: right;justify-items: end;\" id=\"test-id-prefix-eq:1\"><mtext>(1)</mtext></mtd></mtr><mtr><mtd style=\"width: 50%\"></mtd><mtd><mn>3</mn></mtd><mtd><mn>4</mn></mtd><mtd style=\"width: 50%;text-align: right;justify-items: end;\" id=\"test-id-prefix-eq:2\"><mtext>(2)</mtext></mtd></mtr></mtable>"
         );
 
+        let rows_without_tag = [first_row, plain_row(last_cells)];
         assert_eq!(
-            render(&Node::EquationArray {
-                content: &nodes,
-                align: Alignment::Centered,
-                last_row_info: None,
+            render(&Node::Table {
+                kind: TableKind::EquationArray(Alignment::Centered),
+                rows: &rows_without_tag,
             }),
             "<mtable displaystyle=\"true\" scriptlevel=\"0\" style=\"width: 100%\"><mtr><mtd style=\"width: 50%\"></mtd><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd><mtd style=\"width: 50%;text-align: right;justify-items: end;\" id=\"test-id-prefix-eq:1\"><mtext>(1)</mtext></mtd></mtr><mtr><mtd style=\"width: 50%\"></mtd><mtd><mn>3</mn></mtd><mtd><mn>4</mn></mtd><mtd style=\"width: 50%\"></mtd></mtr></mtable>"
         );
     }
 
     #[test]
-    fn render_array() {
-        let nodes = [
-            &Node::Number("1"),
-            &Node::ColumnSeparator,
-            &Node::Number("2"),
-            &Node::RowSeparator {
+    fn render_multline() {
+        // The first row is left-aligned, the last row right-aligned, and the rows in between are
+        // centered, unless a row has a `\shoveleft`/`\shoveright`.
+        let rows = [
+            plain_row(&[&[&Node::Number("1")]]),
+            TableRow {
                 label_info: None,
                 border_top: None,
-                shove: None,
+                border_bottom: None,
+                shove: Some(ColumnAlignment::RightJustified),
+                cells: &[&[&Node::Number("2")]],
             },
-            &Node::Number("3"),
-            &Node::ColumnSeparator,
-            &Node::Number("4"),
+            plain_row(&[&[&Node::Number("3")]]),
+            TableRow {
+                label_info: Some(RowLabelInfo {
+                    tag: EquationTag {
+                        text: "1",
+                        parenthesized: true,
+                    },
+                    link_target: None,
+                }),
+                border_top: None,
+                border_bottom: None,
+                shove: None,
+                cells: &[&[&Node::Number("4")]],
+            },
+        ];
+
+        assert_eq!(
+            render(&Node::Table {
+                kind: TableKind::MultLine,
+                rows: &rows,
+            }),
+            "<mtable displaystyle=\"true\" scriptlevel=\"0\" style=\"width: 100%\"><mtr><mtd style=\"width: 7.5%\"></mtd><mtd style=\"text-align: left;justify-items: start;\"><mn>1</mn></mtd><mtd style=\"width: 7.5%\"></mtd></mtr><mtr><mtd style=\"width: 7.5%\"></mtd><mtd style=\"text-align: right;justify-items: end;\"><mn>2</mn></mtd><mtd style=\"width: 7.5%\"></mtd></mtr><mtr><mtd style=\"width: 7.5%\"></mtd><mtd><mn>3</mn></mtd><mtd style=\"width: 7.5%\"></mtd></mtr><mtr><mtd style=\"width: 7.5%\"></mtd><mtd style=\"text-align: right;justify-items: end;\"><mn>4</mn></mtd><mtd style=\"width: 7.5%;text-align: right;justify-items: end;\"><mtext>(1)</mtext></mtd></mtr></mtable>"
+        );
+    }
+
+    #[test]
+    fn render_array() {
+        let rows = [
+            plain_row(&[&[&Node::Number("1")], &[&Node::Number("2")]]),
+            plain_row(&[&[&Node::Number("3")], &[&Node::Number("4")]]),
         ];
 
         assert_eq!(
             render(&Node::Array {
                 style: None,
-                content: &nodes,
+                rows: &rows,
                 array_spec: &ArraySpec {
                     border_left: None,
-                    border_top: None,
                     is_sub: false,
                     column_spec: &[
                         ColumnSpecEntry::WithContent {
@@ -1723,35 +1799,37 @@ mod tests {
                     ],
                 },
             }),
-            "<mtable><mtr><mtd style=\"text-align: left;justify-items: start;\"><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr><mtr><mtd style=\"text-align: left;justify-items: start;\"><mn>3</mn></mtd><mtd><mn>4</mn></mtd></mtr></mtable>"
+            "<mtable><mtr><mtd style=\"text-align: left;justify-items: start;padding-left: 0.5em;\"><mn>1</mn></mtd><mtd style=\"padding-right: 0.5em;\"><mn>2</mn></mtd></mtr><mtr><mtd style=\"text-align: left;justify-items: start;padding-left: 0.5em;\"><mn>3</mn></mtd><mtd style=\"padding-right: 0.5em;\"><mn>4</mn></mtd></mtr></mtable>"
         );
     }
 
+    /// Two rows with a solid line above the first one and a dashed line above the second one.
+    const ROWS_WITH_HLINES: [TableRow<'static>; 2] = [
+        TableRow {
+            label_info: None,
+            border_top: Some(LineType::Solid),
+            border_bottom: None,
+            shove: None,
+            cells: &[&[&Node::Number("1")], &[&Node::Number("2")]],
+        },
+        TableRow {
+            label_info: None,
+            border_top: Some(LineType::Dashed),
+            border_bottom: None,
+            shove: None,
+            cells: &[&[&Node::Number("3")], &[&Node::Number("4")]],
+        },
+    ];
+
     #[test]
     fn render_array_with_hlines() {
-        // A leading `\hline` (solid) sets `border_top` on the array spec, and an `\hline`
-        // after the `\\` sets `border_top` on the corresponding `RowSeparator`.
-        let nodes = [
-            &Node::Number("1"),
-            &Node::ColumnSeparator,
-            &Node::Number("2"),
-            &Node::RowSeparator {
-                label_info: None,
-                border_top: Some(LineType::Dashed),
-                shove: None,
-            },
-            &Node::Number("3"),
-            &Node::ColumnSeparator,
-            &Node::Number("4"),
-        ];
-
+        // The border of each row is drawn on the cells of that row.
         assert_eq!(
             render(&Node::Array {
                 style: None,
-                content: &nodes,
+                rows: &ROWS_WITH_HLINES,
                 array_spec: &ArraySpec {
                     border_left: None,
-                    border_top: Some(LineType::Solid),
                     is_sub: false,
                     column_spec: &[
                         ColumnSpecEntry::WithContent {
@@ -1765,36 +1843,44 @@ mod tests {
                     ],
                 },
             }),
-            "<mtable style=\"border-top: 0.05em solid currentcolor;\"><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr><mtr><mtd style=\"border-top: 0.05em dashed currentcolor;\"><mn>3</mn></mtd><mtd style=\"border-top: 0.05em dashed currentcolor;\"><mn>4</mn></mtd></mtr></mtable>"
+            "<mtable><mtr><mtd style=\"border-top: 0.05em solid currentcolor;padding-left: 0.5em;\"><mn>1</mn></mtd><mtd style=\"border-top: 0.05em solid currentcolor;padding-right: 0.5em;\"><mn>2</mn></mtd></mtr><mtr><mtd style=\"border-top: 0.05em dashed currentcolor;padding-left: 0.5em;\"><mn>3</mn></mtd><mtd style=\"border-top: 0.05em dashed currentcolor;padding-right: 0.5em;\"><mn>4</mn></mtd></mtr></mtable>"
+        );
+    }
+
+    #[test]
+    fn render_table_with_bottom_border() {
+        // A row can have a line both above and below it.
+        let rows = [TableRow {
+            label_info: None,
+            border_top: Some(LineType::Dashed),
+            border_bottom: Some(LineType::Solid),
+            shove: None,
+            cells: &[&[&Node::Number("1")], &[&Node::Number("2")]],
+        }];
+        assert_eq!(
+            render(&Node::Table {
+                kind: TableKind::Inline {
+                    align: Alignment::Centered,
+                    style: None,
+                },
+                rows: &rows,
+            }),
+            "<mtable><mtr><mtd style=\"border-top: 0.05em dashed currentcolor;border-bottom: 0.05em solid currentcolor;\"><mn>1</mn></mtd><mtd style=\"border-top: 0.05em dashed currentcolor;border-bottom: 0.05em solid currentcolor;\"><mn>2</mn></mtd></mtr></mtable>"
         );
     }
 
     #[test]
     fn render_table_with_hlines() {
-        // Same as `render_array_with_hlines`, but for a matrix: the leading `\hline` sets
-        // `border_top` on the table itself.
-        let nodes = [
-            &Node::Number("1"),
-            &Node::ColumnSeparator,
-            &Node::Number("2"),
-            &Node::RowSeparator {
-                label_info: None,
-                border_top: Some(LineType::Dashed),
-                shove: None,
-            },
-            &Node::Number("3"),
-            &Node::ColumnSeparator,
-            &Node::Number("4"),
-        ];
-
+        // Same as `render_array_with_hlines`, but for a matrix.
         assert_eq!(
             render(&Node::Table {
-                content: &nodes,
-                align: Alignment::Centered,
-                style: None,
-                border_top: Some(LineType::Solid),
+                kind: TableKind::Inline {
+                    align: Alignment::Centered,
+                    style: None,
+                },
+                rows: &ROWS_WITH_HLINES,
             }),
-            "<mtable style=\"border-top: 0.05em solid currentcolor;\"><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr><mtr><mtd style=\"border-top: 0.05em dashed currentcolor;\"><mn>3</mn></mtd><mtd style=\"border-top: 0.05em dashed currentcolor;\"><mn>4</mn></mtd></mtr></mtable>"
+            "<mtable><mtr><mtd style=\"border-top: 0.05em solid currentcolor;\"><mn>1</mn></mtd><mtd style=\"border-top: 0.05em solid currentcolor;\"><mn>2</mn></mtd></mtr><mtr><mtd style=\"border-top: 0.05em dashed currentcolor;\"><mn>3</mn></mtd><mtd style=\"border-top: 0.05em dashed currentcolor;\"><mn>4</mn></mtd></mtr></mtable>"
         );
     }
 

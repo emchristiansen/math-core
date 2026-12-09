@@ -19,10 +19,10 @@ categories = ["science"]
 exclude = ["/src/snapshots", "/tests/snapshots"]
 
 [dependencies]
-mathml-renderer = { path = "../mathml-renderer", package = "math-core-renderer-internal", version = "0.8.2", default-features = false }
+mathml-renderer = { path = "../mathml-renderer", package = "math-core-renderer-internal", version = "0.9.0", default-features = false }
 serde = { version = "1.0.228", optional = true, default-features = false, features = ["derive", "alloc"] }
-phf = { version = "0.14.0", default-features = false, features = ["macros", "ptrhash"] }
-strum = { version = "0.28.0", default-features = false }
+phf = { version = "0.14.0", default-features = false, features = ["macros"] }
+strum = { workspace = true }
 strum_macros = { workspace = true }
 static_assertions  = { workspace = true }
 rustc-hash = { workspace = true }
@@ -33,10 +33,10 @@ ariadne = { workspace = true, optional = true }
 
 [dev-dependencies]
 math-core = { path = ".", features = ["serde", "ariadne"] }
-mathml-renderer = { path = "../mathml-renderer", package = "math-core-renderer-internal", version = "0.8.2", features = ["serde"] }
+mathml-renderer = { path = "../mathml-renderer", package = "math-core-renderer-internal", version = "0.9.0", features = ["serde"] }
 insta = { version = "1.47.2", features = ["default", "ron"] }
 similar = "3.2.0"
-minijinja = "2.20.0"
+minijinja = { version = "3.0.0", features = ["serde"] }
 
 [features]
 default = ["std"]
@@ -49,6 +49,7 @@ std = [
 ]
 serde = ["dep:serde", "mathml-renderer/serde"]
 ariadne = ["dep:ariadne"]
+ptrhash = ["phf/ptrhash"]
 
 [lints]
 workspace = true
