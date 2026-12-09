@@ -291,7 +291,8 @@ impl<'state> Emitter<'state> {
                     write!(self.s, "<mi>")?;
                     false
                 };
-                write!(self.s, "{letter}</mi>")?;
+                let mut buf = [0u8; SuperChar::MAX_LEN_UTF8];
+                write!(self.s, "{}</mi>", EscapeHtml(letter.encode_utf8(&mut buf)))?;
                 if write_mrow {
                     write!(self.s, "</mrow>")?;
                 }
@@ -1139,6 +1140,22 @@ mod tests {
                 name: "<b>x</b>&\"'"
             }),
             "<mo>&lt;b&gt;x&lt;/b&gt;&amp;&quot;&#39;</mo>"
+        );
+    }
+
+    #[test]
+    fn render_identifier_char_escapes_text() {
+        assert_eq!(
+            render(&Node::IdentifierChar('<'.into(), LetterAttr::ForcedUpright)),
+            "<mrow><mspace/><mi mathvariant=\"normal\">&lt;</mi></mrow>"
+        );
+        assert_eq!(
+            render(&Node::IdentifierChar('>'.into(), LetterAttr::ForcedUpright)),
+            "<mrow><mspace/><mi mathvariant=\"normal\">&gt;</mi></mrow>"
+        );
+        assert_eq!(
+            render(&Node::IdentifierChar('&'.into(), LetterAttr::Default)),
+            "<mi>&amp;</mi>"
         );
     }
 

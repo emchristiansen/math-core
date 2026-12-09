@@ -1374,6 +1374,43 @@ fn unicode_greek_capitals_are_upright() {
     }
 }
 
+/// A single-character operator name becomes a single-letter identifier, whose text is
+/// escaped like any other authored text.
+#[test]
+fn operator_name_single_char_is_escaped() {
+    let config = MathCoreConfig {
+        pretty_print: PrettyPrint::Never,
+        ..Default::default()
+    };
+    let converter = LatexToMathML::new(config, vec![]).unwrap();
+
+    for (name, raw, escaped) in [
+        ("<", "<", "&lt;"),
+        (">", ">", "&gt;"),
+        (r"\&", "&", "&amp;"),
+    ] {
+        for latex in [
+            format!(r"\operatorname{{{name}}}"),
+            format!(r"a + \operatorname{{{name}}} x + 1"),
+        ] {
+            for display in [MathDisplay::Inline, MathDisplay::Block] {
+                let mathml = converter
+                    .convert_with_local_state(&latex, display)
+                    .unwrap_or_else(|e| panic!("failed to convert `{latex}` with error '{e}'"))
+                    .mathml;
+                assert!(
+                    mathml.contains(&format!(r#"<mi mathvariant="normal">{escaped}</mi>"#)),
+                    "`{latex}` must escape its operator name, but produced:\n{mathml}",
+                );
+                assert!(
+                    !mathml.contains(&format!(r#"<mi mathvariant="normal">{raw}</mi>"#)),
+                    "`{latex}` must not emit its operator name raw, but produced:\n{mathml}",
+                );
+            }
+        }
+    }
+}
+
 /// A directly typed Greek letter is valid in text mode, where the commands are not.
 #[test]
 fn unicode_greek_in_text_mode() {
