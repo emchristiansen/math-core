@@ -677,10 +677,10 @@
                     <mrow><mspace/><mi mathvariant="normal">d</mi></mrow>
                     <mi>t</mi>
                     <mo>,</mo>
-                    <mi>∂</mi>
+                    <mo lspace="0" rspace="0">𝜕</mo>
                     <mi>t</mi>
                     <mo>,</mo>
-                    <mrow><mspace/><mi mathvariant="normal">∇</mi></mrow>
+                    <mo>∇</mo>
                     <mi>ψ</mi>
                 </math>
             </td>
@@ -726,16 +726,16 @@
                     <mo>,</mo>
                     <mfrac>
                         <msup>
-                            <mi>∂</mi>
+                            <mo lspace="0" rspace="0">𝜕</mo>
                             <mn>2</mn>
                         </msup>
                         <mrow>
-                            <mi>∂</mi>
+                            <mo lspace="0" rspace="0">𝜕</mo>
                             <msub>
                                 <mi>x</mi>
                                 <mn>1</mn>
                             </msub>
-                            <mi>∂</mi>
+                            <mo lspace="0" rspace="0">𝜕</mo>
                             <msub>
                                 <mi>x</mi>
                                 <mn>2</mn>
@@ -1703,7 +1703,7 @@
                                 <mo>¬</mo>
                                 <mo>¬</mo>
                                 <mo>,</mo>
-                                <mo lspace="0" rspace="0">R̸</mo>
+                                <mrow><mspace/><mi>R̸</mi></mrow>
                                 <mo>,</mo>
                                 <mi>⊥</mi>
                                 <mo>,</mo>
@@ -3391,7 +3391,7 @@
                                     <mn>0</mn>
                                 </mtd>
                                 <mtd>
-                                    <mo lspace="0.1667em" rspace="0">⋯</mo>
+                                    <mo lspace="0" rspace="0">⋯</mo>
                                 </mtd>
                                 <mtd>
                                     <mn>0</mn>
@@ -3402,10 +3402,10 @@
                                     <mo lspace="0" rspace="0">⋮</mo>
                                 </mtd>
                                 <mtd>
-                                    <mo rspace="0">⋱</mo>
+                                    <mo lspace="0" rspace="0">⋱</mo>
                                 </mtd>
                                 <mtd>
-                                    <mo rspace="0">⋮</mo>
+                                    <mo lspace="0" rspace="0">⋮</mo>
                                 </mtd>
                             </mtr>
                             <mtr>
@@ -3413,7 +3413,7 @@
                                     <mn>0</mn>
                                 </mtd>
                                 <mtd>
-                                    <mo lspace="0.1667em" rspace="0">⋯</mo>
+                                    <mo lspace="0" rspace="0">⋯</mo>
                                 </mtd>
                                 <mtd>
                                     <mn>0</mn>
@@ -3488,7 +3488,34 @@
         <tr id="n154">
             <td><a href="#n154">154</a></td>
             <td><code>\bigl( \begin{smallmatrix} a&amp;b\\ c&amp;d \end{smallmatrix} \bigr)</code></td>
-            <td class="error">Unknown environment "smallmatrix".</td>
+            <td>
+                <math display="block">
+                    <mo minsize="1.2em" maxsize="1.2em">(</mo>
+                    <mrow>
+                        <mspace width="0.16666667em"/>
+                        <mtable displaystyle="false" scriptlevel="1">
+                            <mtr>
+                                <mtd style="padding: 0.1em 0;">
+                                    <mi>a</mi>
+                                </mtd>
+                                <mtd style="padding: 0.1em 0 0 0.4em;">
+                                    <mi>b</mi>
+                                </mtd>
+                            </mtr>
+                            <mtr>
+                                <mtd style="padding: 0.1em 0;">
+                                    <mi>c</mi>
+                                </mtd>
+                                <mtd style="padding: 0.1em 0 0 0.4em;">
+                                    <mi>d</mi>
+                                </mtd>
+                            </mtr>
+                        </mtable>
+                        <mspace width="0.16666667em"/>
+                    </mrow>
+                    <mo minsize="1.2em" maxsize="1.2em">)</mo>
+                </math>
+            </td>
         </tr>
         <tr id="n155">
             <td><a href="#n155">155</a></td>
@@ -3643,6 +3670,8 @@
                             <mtd style="width: 50%"></mtd>
                             <mtd style="text-align: right;justify-items: end;padding-right: 0;">
                             </mtd>
+                            <mtd style="text-align: left;justify-items: start;padding-left: 0;">
+                            </mtd>
                             <mtd style="width: 50%;text-align: right;justify-items: end;">
                                 <mtext>(3)</mtext>
                             </mtd>
@@ -3668,18 +3697,18 @@
                 <math display="block">
                     <mtable displaystyle="false" scriptlevel="0">
                         <mtr>
-                            <mtd style="text-align: left;justify-items: start;">
+                            <mtd style="text-align: left;justify-items: start;padding-left: 0.5em;">
                                 <mi>z</mi>
                             </mtd>
                             <mtd>
-                                <mo rspace="0">=</mo>
+                                <mo lspace="0" rspace="0">=</mo>
                             </mtd>
-                            <mtd style="text-align: left;justify-items: start;">
+                            <mtd style="text-align: left;justify-items: start;padding-right: 0.5em;">
                                 <mi>a</mi>
                             </mtd>
                         </mtr>
                         <mtr>
-                            <mtd style="text-align: left;justify-items: start;">
+                            <mtd style="text-align: left;justify-items: start;padding-left: 0.5em;">
                                 <mi>f</mi>
                                 <mo stretchy="false">(</mo>
                                 <mi>x</mi>
@@ -3690,9 +3719,9 @@
                                 <mo stretchy="false">)</mo>
                             </mtd>
                             <mtd>
-                                <mo rspace="0">=</mo>
+                                <mo lspace="0" rspace="0">=</mo>
                             </mtd>
-                            <mtd style="text-align: left;justify-items: start;">
+                            <mtd style="text-align: left;justify-items: start;padding-right: 0.5em;">
                                 <mi>x</mi>
                                 <mo>+</mo>
                                 <mi>y</mi>
@@ -3711,18 +3740,18 @@
                 <math display="block">
                     <mtable displaystyle="false" scriptlevel="0">
                         <mtr>
-                            <mtd style="text-align: left;justify-items: start;">
+                            <mtd style="text-align: left;justify-items: start;padding-left: 0.5em;">
                                 <mi>z</mi>
                             </mtd>
                             <mtd>
-                                <mo rspace="0">=</mo>
+                                <mo lspace="0" rspace="0">=</mo>
                             </mtd>
-                            <mtd style="text-align: right;justify-items: end;">
+                            <mtd style="text-align: right;justify-items: end;padding-right: 0.5em;">
                                 <mi>a</mi>
                             </mtd>
                         </mtr>
                         <mtr>
-                            <mtd style="text-align: left;justify-items: start;">
+                            <mtd style="text-align: left;justify-items: start;padding-left: 0.5em;">
                                 <mi>f</mi>
                                 <mo stretchy="false">(</mo>
                                 <mi>x</mi>
@@ -3733,9 +3762,9 @@
                                 <mo stretchy="false">)</mo>
                             </mtd>
                             <mtd>
-                                <mo rspace="0">=</mo>
+                                <mo lspace="0" rspace="0">=</mo>
                             </mtd>
-                            <mtd style="text-align: right;justify-items: end;">
+                            <mtd style="text-align: right;justify-items: end;padding-right: 0.5em;">
                                 <mi>x</mi>
                                 <mo>+</mo>
                                 <mi>y</mi>
@@ -3778,62 +3807,58 @@
                 <math display="block">
                     <mtable style="border-left: 0.05em solid currentcolor;" displaystyle="false" scriptlevel="0">
                         <mtr>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-right: 0.05em solid currentcolor;padding-left: 0.5em;">
                                 <mi>a</mi>
                             </mtd>
                             <mtd style="border-right: 0.05em solid currentcolor;">
                                 <mi>b</mi>
                             </mtd>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-right: 0.05em solid currentcolor;padding-right: 0.5em;">
                                 <mi>S</mi>
                             </mtd>
                         </mtr>
                         <mtr>
-                            <mtd style="border-top: 0.05em solid currentcolor;border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-top: 0.05em solid currentcolor;border-right: 0.05em solid currentcolor;padding-left: 0.5em;">
                                 <mn>0</mn>
                             </mtd>
                             <mtd style="border-top: 0.05em solid currentcolor;border-right: 0.05em solid currentcolor;">
                                 <mn>0</mn>
                             </mtd>
-                            <mtd style="border-top: 0.05em solid currentcolor;border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-top: 0.05em solid currentcolor;border-right: 0.05em solid currentcolor;padding-right: 0.5em;">
                                 <mn>1</mn>
                             </mtd>
                         </mtr>
                         <mtr>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-right: 0.05em solid currentcolor;padding-left: 0.5em;">
                                 <mn>0</mn>
                             </mtd>
                             <mtd style="border-right: 0.05em solid currentcolor;">
                                 <mn>1</mn>
                             </mtd>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-right: 0.05em solid currentcolor;padding-right: 0.5em;">
                                 <mn>1</mn>
                             </mtd>
                         </mtr>
                         <mtr>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-right: 0.05em solid currentcolor;padding-left: 0.5em;">
                                 <mn>1</mn>
                             </mtd>
                             <mtd style="border-right: 0.05em solid currentcolor;">
                                 <mn>0</mn>
                             </mtd>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-right: 0.05em solid currentcolor;padding-right: 0.5em;">
                                 <mn>1</mn>
                             </mtd>
                         </mtr>
                         <mtr>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-right: 0.05em solid currentcolor;padding-left: 0.5em;">
                                 <mn>1</mn>
                             </mtd>
                             <mtd style="border-right: 0.05em solid currentcolor;">
                                 <mn>1</mn>
                             </mtd>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
+                            <mtd style="border-right: 0.05em solid currentcolor;padding-right: 0.5em;">
                                 <mn>0</mn>
-                            </mtd>
-                        </mtr>
-                        <mtr>
-                            <mtd style="border-right: 0.05em solid currentcolor;">
                             </mtd>
                         </mtr>
                     </mtable>
@@ -5855,7 +5880,7 @@
                                     <mn>1</mn>
                                 </mtd>
                                 <mtd style="text-align: left;justify-items: start;padding-right: 0;padding-left:1em;">
-                                    <mo>−</mo>
+                                    <mo lspace="0" rspace="0">−</mo>
                                     <mn>1</mn>
                                     <mo>≤</mo>
                                     <mi>x</mi>

@@ -47,6 +47,7 @@ mod environments;
 mod error;
 mod global_state;
 mod html_utils;
+mod interactive;
 mod lexer;
 mod parser;
 mod predefined;
@@ -75,11 +76,11 @@ pub use mathml_renderer::ast::{CssClassNames, Indentation, Warnings};
 use mathml_renderer::{
     arena::Arena,
     ast::{Emitter, Node},
-    attribute::Style,
     fmt::new_line_and_indent,
 };
 
 pub use self::error::LatexError;
+pub use self::interactive::InteractiveDocument;
 use self::{
     commands::resolve_builtin_cmd,
     custom_cmds::{CmdSource, CustomCmds, RecordedToken, is_valid_macro_name},
@@ -158,16 +159,32 @@ impl Default for MaxExpansions {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Which equations get an equation number.
+///
+/// This mirrors the [`tags` option of MathJax](https://docs.mathjax.org/en/latest/options/input/tex.html),
+/// except that the default here is `Ams`, whereas MathJax defaults to `"none"`.
+///
+/// The strategy only decides which equations are numbered *automatically*. A number which is
+/// set by hand with `\tag` or `\tag*` is shown with every strategy, and it can be set for every
+/// block equation ([`MathDisplay::Block`]), whether it uses one of the environments below or
+/// not. Inline equations cannot have a number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 #[non_exhaustive]
 pub enum TaggingStrategy {
-    // None,
-    /// Equations are numbered as the AMSmath package would do.
+    /// Equations are numbered as the AMSmath package would do: the environments `equation`,
+    /// `align`, `gather` and `multline` are numbered, their starred variants are not.
     #[default]
     Ams,
-    // All,
+    /// No equation is numbered automatically; environments like `equation` and `align` behave
+    /// like their starred variants.
+    None,
+    /// Like `Ams`, but in addition every block equation is numbered which isn't one of the
+    /// environments above (starred or not), as if it had been wrapped in
+    /// `\begin{equation}...\end{equation}`. As in that environment, `\notag` suppresses the
+    /// number.
+    All,
 }
 
 /// Configuration object for the LaTeX to MathML conversion.
@@ -228,7 +245,7 @@ pub struct MathCoreConfig {
     /// This is *not* URL escaped. Use the
     /// [percent-encoding](https://crates.io/crates/percent-encoding) crate if you need to.
     pub id_prefix: String,
-    /// The strategy used for numbering equations. See [`TaggingStrategy`].
+    /// Which equations get an equation number. See [`TaggingStrategy`].
     pub tags: TaggingStrategy,
 }
 
@@ -241,6 +258,7 @@ struct ParserConfig {
     global_group: bool,
     unicode_substitution: UnicodeSubstitution,
     max_expansions: MaxExpansions,
+    tags: TaggingStrategy,
 }
 
 /// Subset of `MathCoreConfig` relevant for the emitter.
@@ -323,6 +341,7 @@ impl LatexToMathML {
             global_group: config.global_group,
             unicode_substitution: config.unicode_substitution,
             max_expansions: config.max_expansions,
+            tags: config.tags,
         };
         Ok(Self {
             emitter_cfg: EmitterConfig::from(config),
@@ -428,6 +447,7 @@ impl LatexToMathML {
                         &arena,
                         &self.emitter_cfg,
                     )
+                    .0
                 })
             })
             .collect()
@@ -443,9 +463,13 @@ fn convert(
 ) -> Result<ConvertResult, Box<LatexError>> {
     let arena = Arena::new();
     let ast = parse(latex, &arena, parser_cfg, state, display)?;
-    Ok(emit(ast, latex, display, &state.label_map, &arena, flags))
+    Ok(emit(ast, latex, display, &state.label_map, &arena, flags).0)
 }
 
+/// Emit the MathML for a parsed snippet.
+///
+/// The second return value says whether the output contains a reference to an equation, in
+/// which case it depends on `label_map` and not just on the snippet itself.
 fn emit(
     ast: Vec<&Node>,
     latex: &str,
@@ -453,7 +477,7 @@ fn emit(
     label_map: &FxHashMap<KString, KString>,
     arena: &Arena,
     flags: &EmitterConfig,
-) -> ConvertResult {
+) -> (ConvertResult, bool) {
     let mut output = String::new();
     output.push_str("<math");
     if flags.xml_namespace {
@@ -469,6 +493,7 @@ fn emit(
 
     let base_indent = if pretty_print { 1 } else { 0 };
     let warnings: Warnings;
+    let has_references: bool;
     if flags.annotation {
         let children_indent = if pretty_print { 2 } else { 0 };
         new_line_and_indent(&mut output, base_indent, flags.indentation);
@@ -483,6 +508,7 @@ fn emit(
         );
         let _ = emitter.emit(node, children_indent);
         warnings = emitter.warnings();
+        has_references = emitter.has_references();
         output = emitter.into_string();
         new_line_and_indent(&mut output, children_indent, flags.indentation);
         output.push_str("<annotation encoding=\"application/x-tex\">");
@@ -505,19 +531,22 @@ fn emit(
             let _ = emitter.emit(node, base_indent);
         }
         warnings = emitter.warnings();
+        has_references = emitter.has_references();
         output = emitter.into_string();
     }
     if pretty_print {
         output.push('\n');
     }
     output.push_str("</math>");
-    ConvertResult {
+    let result = ConvertResult {
         mathml: output,
         warnings,
-    }
+    };
+    (result, has_references)
 }
 
 /// The result of a LaTeX to MathML conversion.
+#[derive(Debug)]
 pub struct ConvertResult {
     pub mathml: String,
     pub warnings: Warnings,
@@ -530,14 +559,11 @@ fn parse<'arena>(
     state: &mut GlobalState,
     display: MathDisplay,
 ) -> Result<Vec<&'arena Node<'arena>>, Box<LatexError>> {
-    let style = match display {
-        MathDisplay::Inline => Style::Text,
-        MathDisplay::Block => Style::Display,
-    };
     let lexer = Lexer::new(latex);
-    let mut p = Parser::new(lexer, arena, parser_cfg, state, style)?;
+    let mut p = Parser::new(lexer, arena, parser_cfg, state, display)?;
     let nodes = p.parse()?;
-    Ok(semantic::enrich(arena, &nodes))
+    let nodes = semantic::enrich(arena, &nodes);
+    p.number_top_level(nodes)
 }
 
 /// Read the macros of the configuration into a store of custom commands.

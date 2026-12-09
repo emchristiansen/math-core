@@ -2,7 +2,7 @@ use insta::assert_snapshot;
 use math_core::{LatexToMathML, MathCoreConfig, MathDisplay, PrettyPrint};
 
 #[test]
-fn main() {
+fn inline_equations() {
     let problems = [
         ("empty", r""),
         ("only_whitespace", r"  "),
@@ -145,6 +145,7 @@ fn main() {
         ("square_root", r"\sqrt 2"),
         ("square_root_without_space", r"\sqrt12"),
         ("square_root_with_space", r"\sqrt 12"),
+        ("square_root_subscript", r"\sqrt x_1"),
         ("complex_square_root", r"\sqrt{x+2}"),
         ("cube_root", r"\sqrt[3]{x}"),
         ("simple_fraction", r"\frac{1}{2}"),
@@ -295,103 +296,8 @@ fn main() {
             r"\left\ulcorner \frac{x}{y} \right\lrcorner",
         ),
         ("matrix", r"\begin{pmatrix} x \\ y \end{pmatrix}"),
-        (
-            "align",
-            r#"\begin{align} f ( x ) &= x^2 + 2 x + 1 \\ &= ( x + 1 )^2\end{align}"#,
-        ),
-        ("align_rel_then_amp", r#"\begin{align}&x\\=\;&2\end{align}"#),
-        ("notag", r#"\begin{align} 1\notag\\2\end{align}"#),
-        ("notag2", r#"\begin{align} 1\mathbf{\notag}\\2\end{align}"#),
-        ("notag3", r#"\begin{align} \notag1\\2\end{align}"#),
-        ("notag4", r#"\begin{align} 1\\\notag2\end{align}"#),
         ("notag_in_the_wild", r#"(\notag + 1)"#),
-        ("tag", r#"\begin{align} 1\nonumber\tag{32}\\2\end{align}"#),
-        (
-            "tag2",
-            r#"\begin{align} 1\mathbf{\tag{32}}\\2\tag{64}\end{align}"#,
-        ),
-        ("tag3", r#"\begin{align} 1\\2\nonumber\tag{32}\end{align}"#),
-        ("tag4", r#"\begin{align*} 1\\2\tag{32}\end{align*}"#),
-        ("tag5", r#"\begin{align*} \tag{32}1\\2\end{align*}"#),
-        ("tag_with_non_number", r"\begin{align}x\tag{A1}\end{align}"),
-        ("tag_with_empty", r"\begin{align} x \tag{} \\ y \end{align}"),
-        ("tag_with_zero", r"\begin{align} x \tag{0} \\ y \end{align}"),
-        (
-            "tag_html_escape",
-            r"\begin{align} x \tag{<b>} \\ y \end{align}",
-        ),
-        (
-            "tag_star",
-            r"\begin{align} 1\nonumber\tag*{32}\\2\end{align}",
-        ),
-        (
-            "tag_star_in_align_star",
-            r"\begin{align*} 1\tag*{A1}\\2\end{align*}",
-        ),
-        (
-            "tag_star_with_label",
-            r"\begin{align*} 1\label{eq:1}\tag*{32}\\2\eqref{eq:1}\end{align*}",
-        ),
-        ("label", r#"\begin{align} 1\label{eq:1}\\2\end{align}"#),
-        (
-            "label_and_tag",
-            r#"\begin{align*} 1\label{eq:1}\tag{32}\\2\end{align*}"#,
-        ),
-        (
-            "label_in_subscript",
-            r#"\begin{align} 1_{x\label{eq:1}}\\2\end{align}"#,
-        ),
-        (
-            "eqref",
-            r#"\begin{align} 1\label{eq:1}\\\eqref{eq:1}\end{align}"#,
-        ),
-        (
-            "label_on_last_row",
-            r#"\begin{align} 1\label{eq:1}\\2\label{eq:2}\end{align}"#,
-        ),
-        (
-            "label_on_only_equation_row",
-            r#"\begin{equation} x\label{eq:1}\end{equation}"#,
-        ),
-        (
-            "eqref_to_last_row_label",
-            r#"\begin{align} 1\label{a}\\2\label{b}\end{align}\eqref{b}"#,
-        ),
         ("undefined_label", r#"\eqref{a}"#),
-        (
-            "simple_forward_ref",
-            r#"\begin{align}\eqref{a}\\x\label{a}\end{align}"#,
-        ),
-        (
-            "label_url_escape",
-            r#"\begin{align} 1\label{ !()*+,-./0:;<=>?@|}\\\eqref{ !()*+,-./0:;<=>?@|}\end{align}"#,
-        ),
-        (
-            "label_on_multline_last_row",
-            r#"\begin{multline} a\\b\\c\label{eq:m}\end{multline}"#,
-        ),
-        ("align_star", r#"\begin{align*}x&=1\\y=2\end{align*}"#),
-        ("align_with_frac", r#"\begin{align}\frac1{2+3}\end{align}"#),
-        ("equation", r#"\begin{equation}x\\=1\end{equation}"#),
-        ("equation_star", r#"\begin{equation*}x\\=1\end{equation*}"#),
-        ("gather", r#"\begin{gather}x=1\\y=2\end{gather}"#),
-        (
-            "gather_nonumber_tag",
-            r#"\begin{gather}x=1\nonumber\\\tag{32}y=2\end{gather}"#,
-        ),
-        (
-            "gather_star",
-            r#"\begin{gather*}x=1\\y=2\tag{1}\end{gather*}"#,
-        ),
-        ("multline", r#"\begin{multline}x=\\1+\\2\end{multline}"#),
-        (
-            "multline_tag",
-            r#"\begin{multline}x=\tag{4}\\1+\\2\end{multline}"#,
-        ),
-        (
-            "multline_with_shove",
-            r#"\begin{multline}\shoveright a\\\shoveleft b\\c\end{multline}"#,
-        ),
         (
             "text_transforms",
             r#"{fi}\ \mathit{fi}\ \mathrm{fi}\ \texttt{fi}"#,
@@ -405,6 +311,11 @@ fn main() {
         ("colon_alone_group", r"x{:}x"),
         ("colon_sqrt", r"\sqrt :"),
         ("colon_subscript", r"x_{x:x}"),
+        (
+            "colon_command",
+            r"f\colon A \to B,\quad a = \colon b,\quad x_{f\colon A}",
+        ),
+        ("colon_command_after_function", r"\sin\colon x"),
         (
             "cases",
             r"f(x):=\begin{cases}0 &\text{if } x \geq 0 \\ \frac{1 + 1}{2} &\text{otherwise.}\end{cases}",
@@ -538,6 +449,42 @@ fn main() {
         ("prime_command_braces", r"f^{\prime}"),
         ("transform_group", r"\mathit{a{bc}d}"),
         ("nabla_in_mathbf", r"\mathbf{\nabla} + \nabla"),
+        ("mathbf_greek", r"\mathbf{\Gamma\gamma\varGamma}"),
+        (
+            "mathbf_class0_symbols",
+            r"\mathbf{\partial\nabla\infty\ell}",
+        ),
+        ("mathbf_letter_run_with_greek", r"\mathbf{a\alpha b}"),
+        ("mathrm_greek", r"\mathrm{\mu\Gamma}"),
+        ("mathit_greek", r"\mathit{\Gamma\gamma}"),
+        ("boldsymbol_nabla_partial", r"\boldsymbol{\nabla\partial} f"),
+        ("bm_nabla_with_sup", r"\bm{\nabla}^2 f"),
+        (
+            "boldsymbol_slashed_partial",
+            r"\boldsymbol{\slashed\partial}",
+        ),
+        ("unicode_greek_in_mathbf", r"\mathbf{αΓ}"),
+        ("unicode_greek_capital", r"Α"),
+        ("unicode_greek_capital_in_mathrm", r"\mathrm{Α}"),
+        ("unicode_greek_capital_run_in_mathrm", r"\mathrm{ΑΒx}"),
+        ("unicode_greek_capital_in_boldsymbol", r"\boldsymbol{Α}"),
+        ("unicode_greek_small_in_mathrm", r"\mathrm{α}"),
+        ("unicode_greek_variants_in_mathrm", r"\mathrm{ϴϵϒ}"),
+        ("pseudo_operator_nabla", r"\sin\nabla f"),
+        ("pseudo_operator_partial_sub", r"\max\partial_x f"),
+        (
+            "pseudo_operator_boldsymbol_nabla",
+            r"\sin\boldsymbol{\nabla} f",
+        ),
+        ("pseudo_operator_nabla_after_arg", r"\sin x\nabla y"),
+        (
+            "pseudo_operator_in_table_cells",
+            r"\begin{pmatrix}\sin & \sin x \\ \lim_n a_n & \max\end{pmatrix}",
+        ),
+        (
+            "pseudo_operator_in_aligned_cells",
+            r"\begin{aligned}\sin a & \sin b & \sin c & \sin d\end{aligned}",
+        ),
         ("mathcal_vs_mathscr", r"\mathcal{A}, \mathscr{A}"),
         ("mathcal_vs_mathscr_single", r"\mathcal A, \mathscr A"),
         ("mathcal_vs_mathscr_multi", r"\mathcal{AB}, \mathscr{AB}"),
@@ -620,6 +567,17 @@ fn main() {
         ("sqrt_equal_three", r"\sqrt{=3}"),
         ("equal_squared", r"==^2 x"),
         ("equal_vectored", r"=\vec{=}x"),
+        ("accent_unbraced_plus", r"\hat+"),
+        ("boxed_unbraced_equal", r"\boxed="),
+        ("boxed_unbraced_pseudo_op", r"\boxed\sin"),
+        ("sup_unbraced_pseudo_op", r"x^\sin"),
+        ("frac_unbraced_pseudo_ops", r"\frac\sin\cos"),
+        ("accent_unbraced_pseudo_op", r"\hat\sin"),
+        ("sup_unbraced_operatorname", r"x^\operatorname{sin}"),
+        ("operatorname_empty", r"\operatorname{}x"),
+        ("boxed_unbraced_mathop", r"\boxed\mathop{x}"),
+        ("overbrace_unbraced_equal", r"\overbrace="),
+        ("mathbf_unbraced_plus", r"a\mathbf+b"),
         ("sqrt_sum", r"\sqrt\sum"),
         ("sqrt_log_braces", r"\sqrt{\log}"),
         ("root_op", r"\sqrt[+]{x}"),
@@ -637,6 +595,49 @@ fn main() {
         ("plus_after_equal_subscript", r"x =_+4"),
         ("plus_after_equal_subscript2", r"x =_2 +4"),
         ("plus_after_equal_subscript3", r"x =_{2} + 4"),
+        ("plus_subscript_before_closing_paren", r"x+_2)"),
+        ("plus_superscript_before_closing_paren", r"x+^2)"),
+        ("plus_subsup_before_closing_paren", r"x+_{2}^{3})"),
+        (
+            "plus_command_subscript_before_closing_paren",
+            r"x+_\mathrm{a})",
+        ),
+        ("plus_frac_subscript_before_closing_paren", r"x+_\frac12)"),
+        ("plus_prime_before_closing_paren", r"x+')"),
+        ("plus_subscript_before_letter", r"x+_2 y"),
+        ("plus_subscript_before_eof", r"x+_2"),
+        ("plus_subscript_at_group_end", r"{x+_2}y"),
+        ("equal_subscript_before_closing_paren", r"(x=_2)"),
+        ("mathbin_subscript_before_closing_paren", r"x\mathbin{+}_2)"),
+        (
+            "mathbin_bare_subscript_before_closing_paren",
+            r"x\mathbin+_2)",
+        ),
+        ("not_equal_subscript_before_closing_paren", r"(x\not=_2)"),
+        ("bigm_subscript_before_closing_paren", r"x\bigm|_2)"),
+        ("bigm_subscript_before_letter", r"x\bigm|_2 y"),
+        (
+            "xarrow_subscript_before_closing_paren",
+            r"x\xrightarrow{a}_2)",
+        ),
+        ("xarrow_subscript_before_letter", r"x\xrightarrow{a}_2 y"),
+        (
+            "overset_plus_subscript_before_closing_paren",
+            r"x\overset{a}+_2)",
+        ),
+        ("overset_plus_subscript_before_letter", r"x\overset{a}+_2 y"),
+        ("overset_mathrel_target", r"x \overset{a}{\mathrel{x}} x"),
+        ("overset_xarrow_target", r"x \overset{a}{\xrightarrow{b}} x"),
+        (
+            "mathrel_overset_plus_subscript",
+            r"x\mathrel{\overset{a}+}_2 y",
+        ),
+        ("mathrel_not_equal_subscript", r"(x\mathrel{\not=}_2)"),
+        (
+            "underset_equal_subscript_before_closing_paren",
+            r"(x\underset{a}=_2)",
+        ),
+        ("comma_subscript_before_eof", r"x,_2"),
         ("many_plus", r"4++++4"),
         ("sin_plus_cos", r"\sin + \cos"),
         ("equal_equal", r"4==4"),
@@ -686,8 +687,36 @@ fn main() {
             r"\begin{array}{ ||::|l } 10\\ 2 \end{array}",
         ),
         (
+            "array_trailing_lines",
+            r"\begin{array}{ c||: } 1\\ \hline 2 \end{array}",
+        ),
+        (
             "array_hlines",
             r"\begin{array}{cc} \hline 1 & 2 \\ \hline 3 & 4 \\ \hdashline 5 & 6 \\ \hline \end{array}",
+        ),
+        (
+            "array_incomplete_row_hline",
+            r"\begin{array}{cc}1 & 2\\\hline 3\end{array}",
+        ),
+        (
+            "matrix_trailing_newline",
+            r"\begin{matrix} a\\ b\\ \end{matrix}",
+        ),
+        (
+            "matrix_trailing_double_newline",
+            r"\begin{matrix} a\\ b\\ \\ \end{matrix}",
+        ),
+        (
+            "array_trailing_newline_hline",
+            r"\begin{array}{c} a\\ b\\ \hline \end{array}",
+        ),
+        (
+            "array_hline_then_trailing_newline",
+            r"\begin{array}{c} a\\ \hline \\ \end{array}",
+        ),
+        (
+            "cases_trailing_newline",
+            r"\begin{cases} a & b\\ c & d\\ \end{cases}",
         ),
         (
             "matrix_hlines",
@@ -715,10 +744,6 @@ fn main() {
         ),
         ("color_continues_past_newline", r"\color{red}a\\ b"),
         (
-            "align_color_ends_at_row",
-            r"\begin{align}\color{red} a &= b \\ c &= d\end{align}",
-        ),
-        (
             "matrix_over_in_cell",
             r"\begin{matrix} a \over b & c \end{matrix}",
         ),
@@ -745,6 +770,22 @@ fn main() {
         (
             "subarray",
             r"\sum_{\begin{subarray}{c} 0 \le i \le m\\ 0 < j < n \end{subarray}}",
+        ),
+        (
+            "smallmatrix",
+            r"x = \left(\begin{smallmatrix} a & b \\ c & d \end{smallmatrix}\right) + y",
+        ),
+        (
+            "smallmatrix_in_script",
+            r"x_{\begin{smallmatrix} 1 & 2 \\ 3 & 4 \end{smallmatrix}}",
+        ),
+        (
+            "smallmatrix_incomplete_row_hline",
+            r"\begin{smallmatrix} 1 & 2 \\ \hline 3 \\ \end{smallmatrix}",
+        ),
+        (
+            "smallmatrix_style_ends_at_column",
+            r"\begin{smallmatrix}\displaystyle \sum & \sum\end{smallmatrix}",
         ),
         ("mod", r"a \equiv r \mod n"),
         ("mod_display_style", r"\displaystyle a \equiv r \mod n"),
@@ -919,6 +960,10 @@ fn main() {
             r"a\nobreakspace b + \text{c\nobreakspace d}",
         ),
         (
+            "text_from_custom_cmd_arg_without_braces",
+            r"\newcommand{\t}[1]{\text{#1}}\t+\t'",
+        ),
+        (
             "big_braket",
             r"\Braket{\phi|\dfrac{\partial^2}{\partial t^2}|\psi}",
         ),
@@ -934,6 +979,36 @@ fn main() {
         ("set_class_lookahead", r"\set{ = | x }"),
         ("big_braket_class_lookahead", r"\Braket{=|x}"),
         ("raisebox_basic", r"\raisebox{1em}{foobar}"),
+        (
+            "url_in_text",
+            r"\text{see \url{https://example.com/a\%20b\#frag} now}",
+        ),
+        (
+            "url_with_size",
+            r"\text{\large \url{http://ex.org/~u/a_b?c=1&d=2}}",
+        ),
+        ("url_in_textbf", r"\textbf{a \url{x.org} b}"),
+        ("url_in_raisebox", r"\raisebox{2pt}{\url{x.org}}"),
+        ("url_spaces", r"\text{a \url{ https://ex.org/ a b/ c } b}"),
+        (
+            "href_in_text",
+            r"\text{see \href{https://ex.org/a\%20b}{the docs} now}",
+        ),
+        (
+            "href_mixed_styles",
+            r"\text{\href{https://ex.org}{the \textbf{docs}}}",
+        ),
+        ("href_in_textbf", r"\textbf{\href{x.org}{a}}"),
+        ("href_with_size", r"\text{\large\href{x.org}{a}}"),
+        ("href_unbraced_link_text", r"\text{\href{x.org}y z}"),
+        ("href_in_raisebox", r"\raisebox{2pt}{\href{x.org}{a}}"),
+        (
+            "raisebox_in_href",
+            r"\text{\href{x.org}{a\raisebox{1pt}{b}}}",
+        ),
+        ("url_in_href", r"\text{\href{x.org}{a \url{y.org} b}}"),
+        ("href_mailto", r"\text{\href{mailto:a@b.org}{mail}}"),
+        ("url_fragment_with_colon", r"\text{\url{\#sec:intro}}"),
         ("raisebox_negative", r"\raisebox{-1em}{foobar}"),
         (
             "raisebox_stack_same",
@@ -967,6 +1042,402 @@ fn main() {
             .convert_with_local_state(problem, MathDisplay::Inline)
             .unwrap_or_else(|e| panic!("failed to convert `{}` with error '{}'", problem, e));
         assert_snapshot!(name, &mathml.mathml, problem);
+    }
+}
+
+/// The display environments make up a whole equation, so they are only allowed in block
+/// equations, and so are `\tag` and `\label`.
+#[test]
+fn block_equations() {
+    let problems = [
+        ("tag_without_environment", r"x = 1 \tag{A}"),
+        ("tag_star_without_environment", r"x = 1 \tag*{A}"),
+        ("tag_in_group_without_environment", r"\frac{x \tag{3}}{2}"),
+        (
+            "tag_and_label_without_environment",
+            r"x \label{eq:x} \tag{3} \quad \eqref{eq:x}",
+        ),
+        ("label_without_tag_or_environment", r"x \label{eq:x}"),
+        ("notag_without_environment", r"x \notag"),
+        (
+            "tag_after_aligned",
+            r"a = \begin{aligned}x\\y\end{aligned} \tag{A}",
+        ),
+        // In environments which are only a part of the equation, `\tag`, `\label` and
+        // `\notag` apply to the equation (or the row of it) which they are in.
+        ("tag_in_matrix", r"\begin{matrix}a\tag{A}\\b\end{matrix}"),
+        (
+            "tag_in_cases_in_align",
+            r"\begin{align}a\\\begin{cases}b\\c\tag{C}\end{cases}\end{align}",
+        ),
+        (
+            "label_in_matrix_in_equation",
+            r"\begin{equation}\begin{pmatrix}a\label{a}\end{pmatrix}\quad\eqref{a}\end{equation}",
+        ),
+        (
+            "notag_in_matrix_in_equation",
+            r"\begin{equation}\begin{pmatrix}a\notag\end{pmatrix}\end{equation}",
+        ),
+        // `aligned` and `gathered` are cut off from the numbering, except for `\label`.
+        (
+            "label_in_aligned_in_equation",
+            r"\begin{equation}\begin{aligned}x\label{a}\end{aligned}\quad\eqref{a}\end{equation}",
+        ),
+        (
+            "notag_in_aligned_in_equation",
+            r"\begin{equation}\begin{aligned}x\notag\end{aligned}\end{equation}",
+        ),
+        // `multline` is a single equation, whose number is shown in the last row.
+        (
+            "multline_star_tag_in_first_row",
+            r"\begin{multline*}a\tag{A}\\b\end{multline*}",
+        ),
+        (
+            "multline_label_in_first_row",
+            r"\begin{multline}a\label{x}\\b\end{multline}",
+        ),
+        (
+            "tag_and_notag_in_same_row",
+            r"\begin{align}a\tag{A}\notag\\b\end{align}",
+        ),
+        (
+            "align",
+            r#"\begin{align} f ( x ) &= x^2 + 2 x + 1 \\ &= ( x + 1 )^2\end{align}"#,
+        ),
+        ("align_rel_then_amp", r#"\begin{align}&x\\=\;&2\end{align}"#),
+        ("align_incomplete_row", r"\begin{align}1 & 2\\3\end{align}"),
+        ("notag", r#"\begin{align} 1\notag\\2\end{align}"#),
+        ("notag2", r#"\begin{align} 1\mathbf{\notag}\\2\end{align}"#),
+        ("notag3", r#"\begin{align} \notag1\\2\end{align}"#),
+        ("notag4", r#"\begin{align} 1\\\notag2\end{align}"#),
+        ("tag", r#"\begin{align} 1\nonumber\tag{32}\\2\end{align}"#),
+        (
+            "tag2",
+            r#"\begin{align} 1\mathbf{\tag{32}}\\2\tag{64}\end{align}"#,
+        ),
+        ("tag3", r#"\begin{align} 1\\2\nonumber\tag{32}\end{align}"#),
+        ("tag4", r#"\begin{align*} 1\\2\tag{32}\end{align*}"#),
+        ("tag5", r#"\begin{align*} \tag{32}1\\2\end{align*}"#),
+        ("tag_with_non_number", r"\begin{align}x\tag{A1}\end{align}"),
+        ("tag_with_empty", r"\begin{align} x \tag{} \\ y \end{align}"),
+        (
+            "tag_text_mode",
+            r#"\begin{align} x \tag{a~b\"a} \\ y \tag*{\textbf{A} 1} \end{align}"#,
+        ),
+        (
+            "tag_text_mode_eqref",
+            r"\begin{align} x \label{l} \tag{\emph{x}y} \\ \eqref{l} \end{align}",
+        ),
+        ("tag_with_zero", r"\begin{align} x \tag{0} \\ y \end{align}"),
+        (
+            "tag_html_escape",
+            r"\begin{align} x \tag{<b>} \\ y \end{align}",
+        ),
+        (
+            "tag_star",
+            r"\begin{align} 1\nonumber\tag*{32}\\2\end{align}",
+        ),
+        (
+            "tag_star_in_align_star",
+            r"\begin{align*} 1\tag*{A1}\\2\end{align*}",
+        ),
+        (
+            "tag_star_with_label",
+            r"\begin{align*} 1\label{eq:1}\tag*{32}\\2\eqref{eq:1}\end{align*}",
+        ),
+        ("label", r#"\begin{align} 1\label{eq:1}\\2\end{align}"#),
+        (
+            "label_and_tag",
+            r#"\begin{align*} 1\label{eq:1}\tag{32}\\2\end{align*}"#,
+        ),
+        (
+            "label_in_subscript",
+            r#"\begin{align} 1_{x\label{eq:1}}\\2\end{align}"#,
+        ),
+        (
+            "eqref",
+            r#"\begin{align} 1\label{eq:1}\\\eqref{eq:1}\end{align}"#,
+        ),
+        (
+            "label_on_last_row",
+            r#"\begin{align} 1\label{eq:1}\\2\label{eq:2}\end{align}"#,
+        ),
+        (
+            "label_on_only_equation_row",
+            r#"\begin{equation} x\label{eq:1}\end{equation}"#,
+        ),
+        (
+            "simple_forward_ref",
+            r#"\begin{align}\eqref{a}\\x\label{a}\end{align}"#,
+        ),
+        (
+            "label_url_escape",
+            r#"\begin{align} 1\label{ !()*+,-./0:;<=>?@|}\\\eqref{ !()*+,-./0:;<=>?@|}\end{align}"#,
+        ),
+        (
+            "label_on_multline_last_row",
+            r#"\begin{multline} a\\b\\c\label{eq:m}\end{multline}"#,
+        ),
+        ("align_star", r#"\begin{align*}x&=1\\y=2\end{align*}"#),
+        ("align_with_frac", r#"\begin{align}\frac1{2+3}\end{align}"#),
+        ("equation", r#"\begin{equation}x\\=1\end{equation}"#),
+        ("equation_star", r#"\begin{equation*}x\\=1\end{equation*}"#),
+        ("gather", r#"\begin{gather}x=1\\y=2\end{gather}"#),
+        (
+            "gather_nonumber_tag",
+            r#"\begin{gather}x=1\nonumber\\\tag{32}y=2\end{gather}"#,
+        ),
+        (
+            "gather_star",
+            r#"\begin{gather*}x=1\\y=2\tag{1}\end{gather*}"#,
+        ),
+        ("multline", r#"\begin{multline}x=\\1+\\2\end{multline}"#),
+        (
+            "multline_tag",
+            r#"\begin{multline}x=\tag{4}\\1+\\2\end{multline}"#,
+        ),
+        (
+            "multline_with_shove",
+            r#"\begin{multline}\shoveright a\\\shoveleft b\\c\end{multline}"#,
+        ),
+        (
+            "equal_subscript_before_ampersand",
+            r"\begin{align}a=_2&b\end{align}",
+        ),
+        (
+            "gather_trailing_newline",
+            r"\begin{gather} a\\ b\\ \end{gather}",
+        ),
+        (
+            "align_color_ends_at_row",
+            r"\begin{align}\color{red} a &= b \\ c &= d\end{align}",
+        ),
+        (
+            "align_surrounded_by_whitespace",
+            "  \\begin{align}x\\end{align}\n ",
+        ),
+        (
+            "align_after_definition",
+            r"\newcommand{\x}{y}\begin{align}\x\end{align}",
+        ),
+        (
+            "align_from_custom_command",
+            r"\newcommand{\x}{\begin{align}}\x y\end{align}",
+        ),
+        (
+            "aligned_in_equation",
+            r"\begin{equation}\begin{aligned}x&=1\\y&=2\end{aligned}\end{equation}",
+        ),
+        (
+            "label_with_tilde",
+            r"\begin{equation}x\label{a~b}\quad\eqref{a~b}\end{equation}",
+        ),
+        (
+            "label_with_tilde_from_custom_cmd_arg",
+            r"\newcommand{\lab}[1]{x\label{#1}}\begin{equation}\lab~\quad\eqref{~}\end{equation}",
+        ),
+        (
+            "label_with_plus_from_custom_cmd_arg",
+            r"\newcommand{\lab}[1]{x\label{#1}}\begin{equation}\lab+\quad\eqref{+}\end{equation}",
+        ),
+    ];
+
+    let config = MathCoreConfig {
+        pretty_print: PrettyPrint::Always,
+        ..Default::default()
+    };
+    let converter = LatexToMathML::new(config, vec![]).unwrap();
+    for (name, problem) in problems.into_iter() {
+        let mathml = converter
+            .convert_with_local_state(problem, MathDisplay::Block)
+            .unwrap_or_else(|e| panic!("failed to convert `{}` with error '{}'", problem, e));
+        assert_snapshot!(name, &mathml.mathml, problem);
+    }
+}
+
+/// The upper-case Greek letters, paired with the commands that produce them.
+///
+/// U+03A2 is unassigned, so the range has a hole between `Ρ` and `Σ`.
+const GREEK_CAPITALS: [(char, &str); 24] = [
+    ('Α', r"\Alpha"),
+    ('Β', r"\Beta"),
+    ('Γ', r"\Gamma"),
+    ('Δ', r"\Delta"),
+    ('Ε', r"\Epsilon"),
+    ('Ζ', r"\Zeta"),
+    ('Η', r"\Eta"),
+    ('Θ', r"\Theta"),
+    ('Ι', r"\Iota"),
+    ('Κ', r"\Kappa"),
+    ('Λ', r"\Lambda"),
+    ('Μ', r"\Mu"),
+    ('Ν', r"\Nu"),
+    ('Ξ', r"\Xi"),
+    ('Ο', r"\Omicron"),
+    ('Π', r"\Pi"),
+    ('Ρ', r"\Rho"),
+    ('Σ', r"\Sigma"),
+    ('Τ', r"\Tau"),
+    ('Υ', r"\Upsilon"),
+    ('Φ', r"\Phi"),
+    ('Χ', r"\Chi"),
+    ('Ψ', r"\Psi"),
+    ('Ω', r"\Omega"),
+];
+
+/// A directly typed upper-case Greek letter must behave exactly like the command for it.
+///
+/// In `unicode-math`'s default `math-style=TeX`, upper-case Greek is upright, so `Α` is the
+/// `\Alpha` case (upright, and affected by math alphabets), not the `\varAlpha` case (italic,
+/// and immune to them).
+///
+/// The templates deliberately avoid a space after the command, because `\Alpha x` and `Αx`
+/// are not the same input.
+#[test]
+fn unicode_greek_capitals_match_commands() {
+    let templates = [
+        "@",
+        r"\mathrm{@}",
+        r"\mathbf{@}",
+        r"\mathit{@}",
+        r"\mathsf{@}",
+        r"\boldsymbol{@}",
+        r"\symbf{@}",
+        // A letter run: the directly typed letter has to join the surrounding `<mi>`.
+        r"\mathrm{x@}",
+        r"\mathrm{@@}",
+        r"@_2",
+    ];
+
+    let config = MathCoreConfig {
+        pretty_print: PrettyPrint::Always,
+        ..Default::default()
+    };
+    let converter = LatexToMathML::new(config, vec![]).unwrap();
+    let convert = |latex: &str| {
+        converter
+            .convert_with_local_state(latex, MathDisplay::Inline)
+            .unwrap_or_else(|e| panic!("failed to convert `{latex}` with error '{e}'"))
+            .mathml
+    };
+
+    for (letter, command) in GREEK_CAPITALS {
+        for template in templates {
+            let direct = template.replace('@', letter.encode_utf8(&mut [0u8; 4]));
+            let via_command = template.replace('@', command);
+            assert_eq!(
+                convert(&direct),
+                convert(&via_command),
+                "`{direct}` and `{via_command}` must produce the same MathML",
+            );
+        }
+    }
+}
+
+/// A directly typed upper-case Greek letter is rendered upright.
+///
+/// A single-character `<mi>` is italicized by MathML Core's `math-auto` text transform, and
+/// that transform covers U+0391–U+03A9, so upright has to be spelled out with
+/// `mathvariant="normal"`.
+#[test]
+fn unicode_greek_capitals_are_upright() {
+    let config = MathCoreConfig {
+        pretty_print: PrettyPrint::Always,
+        ..Default::default()
+    };
+    let converter = LatexToMathML::new(config, vec![]).unwrap();
+    let convert = |latex: &str| {
+        converter
+            .convert_with_local_state(latex, MathDisplay::Inline)
+            .unwrap_or_else(|e| panic!("failed to convert `{latex}` with error '{e}'"))
+            .mathml
+    };
+
+    for (letter, _) in GREEK_CAPITALS {
+        for latex in [letter.to_string(), format!(r"\mathrm{{{letter}}}")] {
+            let mathml = convert(&latex);
+            assert!(
+                mathml.contains(r#"<mi mathvariant="normal">"#),
+                "`{latex}` must be upright, but produced:\n{mathml}",
+            );
+        }
+    }
+
+    // Lower-case Greek, and the variant letters, stay italic and are not affected by
+    // math alphabets, just like `\alpha` and `\varGamma`.
+    for latex in ["α", r"\mathrm{α}", "ϑ", r"\mathrm{ϵ}", r"\mathrm{ϴ}"] {
+        let mathml = convert(latex);
+        assert!(
+            !mathml.contains("mathvariant"),
+            "`{latex}` must stay italic, but produced:\n{mathml}",
+        );
+    }
+}
+
+/// A single-character operator name becomes a single-letter identifier, whose text is
+/// escaped like any other authored text.
+#[test]
+fn operator_name_single_char_is_escaped() {
+    let config = MathCoreConfig {
+        pretty_print: PrettyPrint::Never,
+        ..Default::default()
+    };
+    let converter = LatexToMathML::new(config, vec![]).unwrap();
+
+    for (name, raw, escaped) in [
+        ("<", "<", "&lt;"),
+        (">", ">", "&gt;"),
+        (r"\&", "&", "&amp;"),
+    ] {
+        for latex in [
+            format!(r"\operatorname{{{name}}}"),
+            format!(r"a + \operatorname{{{name}}} x + 1"),
+        ] {
+            for display in [MathDisplay::Inline, MathDisplay::Block] {
+                let mathml = converter
+                    .convert_with_local_state(&latex, display)
+                    .unwrap_or_else(|e| panic!("failed to convert `{latex}` with error '{e}'"))
+                    .mathml;
+                assert!(
+                    mathml.contains(&format!(r#"<mi mathvariant="normal">{escaped}</mi>"#)),
+                    "`{latex}` must escape its operator name, but produced:\n{mathml}",
+                );
+                assert!(
+                    !mathml.contains(&format!(r#"<mi mathvariant="normal">{raw}</mi>"#)),
+                    "`{latex}` must not emit its operator name raw, but produced:\n{mathml}",
+                );
+            }
+        }
+    }
+}
+
+/// A directly typed Greek letter is valid in text mode, where the commands are not.
+#[test]
+fn unicode_greek_in_text_mode() {
+    let config = MathCoreConfig {
+        pretty_print: PrettyPrint::Always,
+        ..Default::default()
+    };
+    let converter = LatexToMathML::new(config, vec![]).unwrap();
+
+    for (letter, command) in GREEK_CAPITALS {
+        let direct = format!(r"\text{{{letter}}}");
+        let mathml = converter
+            .convert_with_local_state(&direct, MathDisplay::Inline)
+            .unwrap_or_else(|e| panic!("failed to convert `{direct}` with error '{e}'"));
+        assert!(
+            mathml.mathml.contains(&format!("<mtext>{letter}</mtext>")),
+            "`{direct}` must produce the letter in an `<mtext>`, but produced:\n{}",
+            mathml.mathml,
+        );
+
+        let via_command = format!(r"\text{{{command}}}");
+        assert!(
+            converter
+                .convert_with_local_state(&via_command, MathDisplay::Inline)
+                .is_err(),
+            "`{via_command}` must be rejected in text mode",
+        );
     }
 }
 

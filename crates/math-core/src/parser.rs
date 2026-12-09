@@ -7,16 +7,16 @@ use core::{mem, ops::Range};
 use kstring::KString;
 use mathml_renderer::{
     arena::{Arena, Buffer},
-    ast::{MultiscriptPair, Node},
+    ast::{AHref, MultiscriptPair, Node},
     attribute::{FracAttr, LetterAttr, MathSpacing, OpAttrs, OpRoles, RowAttrs, Style},
     length::{Length, LengthSet, LengthUnit},
     super_char::SuperChar,
     symbol::{self, OpCategory, OrdCategory, OrdLike, RelCategory},
-    table::{EquationTag, RowLabelInfo},
+    table::{Alignment, EquationTag, RowLabelInfo, TableCell, TableKind, TableRow},
 };
 
 use crate::{
-    ParserConfig,
+    MathDisplay, ParserConfig, TaggingStrategy,
     atof::limited_float_parse,
     character_class::{
         Class, DelimiterSpacing, FenceOptions, MathVariant, ParenType, StretchableOp, Stretchy,
@@ -25,8 +25,8 @@ use crate::{
     color_defs::get_color,
     custom_cmds::RecordedToken,
     environments::{
-        CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, Env, EnvState, OPEN_BRACE, OPEN_BRACKET,
-        OPEN_PAREN,
+        CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, Env, EnvState, EquationNumbering, OPEN_BRACE,
+        OPEN_BRACKET, OPEN_PAREN,
     },
     error::{DelimiterModifier, LatexErrKind, LatexError, LimitedUsabilityToken, Place},
     global_state::GlobalState,
@@ -36,13 +36,13 @@ use crate::{
     split_on_ascii::split_on_ascii,
     text_parser::TextSnippet,
     token::{
-        DefineMode, EndToken, InfixDelim, LimitsKind, MathClassKind, Mode, PhantomKind,
+        DefineMode, EndToken, InfixDelim, LimitsKind, MathClassKind, Mode, Operator, PhantomKind,
         PrimeDirection, PrimeKind, Span, TokSpan, Token, UnitKind, VerticalLineDef,
     },
     token_queue::{CmdArgs, MacroArgument, OneOrNone, TokenQueue},
 };
 
-const FULL_STOP_TOKEN: Token = Token::Letter(SuperChar::from_char('.'), Mode::MathOrText);
+const FULL_STOP_TOKEN: Token = Token::Letter('.', Mode::MathOrText);
 
 pub(crate) struct Parser<'state, 'arena> {
     pub(super) tokens: TokenQueue<'state, 'arena>,
@@ -61,9 +61,13 @@ struct ParserState<'arena> {
     /// this is not the case for style-only rows.
     /// This is currently a hack, which should be replaced by a more robust solution later.
     right_boundary_hack: bool,
-    env: EnvState<'arena>,
+    env: EnvState,
+    /// The numbering of the equation, which only a block equation has.
+    numbering: Option<EquationNumbering<'arena>>,
     /// The current style (display/text/script/scriptscript) for the surrounding group.
     style: Style,
+    /// Whether a display environment like `align` may begin at the current position.
+    display_env: DisplayEnvPermission,
     /// The current meaning of the character `|`, which `\set`, `\Set` and `\Braket` change.
     vertical_line_def: Option<VerticalLineDef>,
     /// How many more custom commands may be expanded before we give up.
@@ -75,28 +79,75 @@ struct ParserState<'arena> {
     expansions_left: u32,
 }
 
+/// Whether a display environment (see [`Env::is_display_env`]) may begin at the current
+/// position.
+///
+/// Such an environment has to be the only content of a block equation. Nothing but
+/// definitions (`\newcommand`, `\def`, `\let`) and other tokens without any effect on what
+/// follows may come before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayEnvPermission {
+    /// We are at the very start of a block equation.
+    Allowed,
+    /// We are in a block equation, but its start lies behind us.
+    NotAtStart,
+    /// We are in an inline equation, which cannot contain display environments at all.
+    InlineMath,
+}
+
+impl DisplayEnvPermission {
+    /// Record that the start of the equation lies behind us, and return the permission as it
+    /// was up to now.
+    #[inline]
+    fn pass_start(&mut self) -> Self {
+        let old = *self;
+        if old == DisplayEnvPermission::Allowed {
+            *self = DisplayEnvPermission::NotAtStart;
+        }
+        old
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SequenceEnd {
     EndToken(EndToken),
     AnyEndToken,
+    /// A cell of a table-like environment, which ends at the next `&`, `\\` or `\end{...}`.
+    TableCell,
 }
 
 impl SequenceEnd {
     #[inline]
-    fn matches(self, other: &Token, meaningful_newlines: bool) -> bool {
+    fn matches(self, other: &Token, env: EnvState) -> bool {
         match self {
             SequenceEnd::EndToken(token) => token.matches(other),
+            SequenceEnd::TableCell => match other {
+                Token::End(_) => true,
+                // Where `&` is not allowed, it is left to `parse_token`, which reports the error.
+                Token::NewColumn => env.allow_columns,
+                // Where `\\` is not meaningful, it is ignored.
+                Token::NewLine => env.meaningful_newlines,
+                _ => false,
+            },
             SequenceEnd::AnyEndToken => match other {
-                // In a table, each cell is its own group, so a switch like `\color` only
-                // extends to the end of the cell. Outside of a table, `&` is an error anyway.
                 Token::Eoi | Token::GroupEnd | Token::End(_) | Token::Right | Token::NewColumn => {
                     true
                 }
                 // Where `\\` is not meaningful, it is ignored, so a switch like `\color`
                 // continues past it.
-                Token::NewLine => meaningful_newlines,
+                Token::NewLine => env.meaningful_newlines,
                 _ => false,
             },
+        }
+    }
+
+    /// The end token which is reported if the input ends before this sequence does.
+    #[inline]
+    fn end_token(self) -> Option<EndToken> {
+        match self {
+            SequenceEnd::EndToken(token) => Some(token),
+            SequenceEnd::AnyEndToken => None,
+            SequenceEnd::TableCell => Some(EndToken::End),
         }
     }
 }
@@ -108,10 +159,14 @@ enum ParseAs {
     /// A continued sequence keeps the previous sequence state even if a new group is
     /// started.
     ContinueSequence,
-    /// For an `Arg`, all spacing is ignored, so we may as well strip it away.
+    /// For an `Arg`, all spacing is ignored, so we may as well leave it with default spacing.
     Arg,
-    /// For an `ArgWithSpace`, operator spacing is significant, so we have to be
-    /// careful to set it correctly.
+    /// For an `ArgWithSpace`, spacing is not ignored.
+    ///
+    /// In practice the spacing of such an argument needs to be zero. Such an argument is a math
+    /// list of its own, like the content of a group: an unbraced `\boxed=` is spaced like
+    /// `\boxed{=}`. So the single token is treated as if it were preceded by an opening brace and
+    /// followed by a closing one, which leaves it without spacing on either side.
     ArgWithSpace,
 }
 
@@ -119,6 +174,24 @@ impl ParseAs {
     #[inline]
     fn in_sequence(self) -> bool {
         matches!(self, ParseAs::Sequence | ParseAs::ContinueSequence)
+    }
+
+    /// Whether the spacing around the parsed token ends up being visible, which it is
+    /// everywhere except in a plain `Arg`.
+    #[inline]
+    fn requires_spacing(self) -> bool {
+        !matches!(self, ParseAs::Arg)
+    }
+
+    /// The class which a token parsed this way sees to its left when nothing else is known
+    /// about what precedes it.
+    #[inline]
+    fn initial_prev_class(self) -> Class {
+        match self {
+            // The argument starts a math list of its own.
+            ParseAs::ArgWithSpace => Class::Open,
+            ParseAs::Sequence | ParseAs::ContinueSequence | ParseAs::Arg => Class::Default,
+        }
     }
 }
 
@@ -153,8 +226,18 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         arena: &'arena Arena,
         parser_cfg: &'arena ParserConfig,
         global_state: &'state mut GlobalState,
-        style: Style,
+        display: MathDisplay,
     ) -> ParseResult<Self> {
+        let (style, display_env) = match display {
+            MathDisplay::Inline => (Style::Text, DisplayEnvPermission::InlineMath),
+            MathDisplay::Block => (Style::Display, DisplayEnvPermission::Allowed),
+        };
+        // A block equation as a whole can carry an equation number. It only gets one
+        // automatically with `TaggingStrategy::All`; otherwise it has to be set with `\tag`.
+        let numbering = matches!(display, MathDisplay::Block).then(|| {
+            let automatic = matches!(parser_cfg.tags, TaggingStrategy::All);
+            EquationNumbering::new(automatic, false)
+        });
         let input_length = lexer.input_length();
         let tokens = TokenQueue::new(lexer, parser_cfg, global_state)?;
         Ok(Parser {
@@ -166,7 +249,9 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 transform: None,
                 right_boundary_hack: false,
                 env: EnvState::default(),
+                numbering,
                 style,
+                display_env,
                 vertical_line_def: None,
                 expansions_left: parser_cfg.max_expansions.0,
             },
@@ -181,6 +266,37 @@ impl<'state, 'arena> Parser<'state, 'arena> {
     #[inline]
     pub(crate) fn parse(&mut self) -> ParseResult<Vec<&'arena Node<'arena>>> {
         self.parse_sequence(SequenceEnd::EndToken(EndToken::Eoi), Class::Open, true)
+    }
+
+    /// Give the snippet as a whole an equation number, if it is to have one, by making it the
+    /// only row of a numbered equation array, as if it were the content of an `equation`
+    /// environment. Otherwise, the nodes are returned as they are.
+    ///
+    /// This is to be called with the result of [`Self::parse`]. Only a block equation can have
+    /// a number, and only if it isn't a display environment, which takes care of the numbering
+    /// itself. The number is either set with `\tag`, or, with [`TaggingStrategy::All`],
+    /// assigned automatically.
+    pub(crate) fn number_top_level(
+        &mut self,
+        nodes: Vec<&'arena Node<'arena>>,
+    ) -> ParseResult<Vec<&'arena Node<'arena>>> {
+        let span = self.tokens.peek().span();
+        let Some(label_info) = self.finish_numbered_row(true, span)? else {
+            return Ok(nodes);
+        };
+        let row = TableRow {
+            label_info: Some(label_info),
+            border_top: None,
+            border_bottom: None,
+            shove: None,
+            cells: self
+                .arena
+                .alloc_table_cells(&[self.arena.push_slice(&nodes)]),
+        };
+        Ok(vec![self.commit(Node::Table {
+            kind: TableKind::EquationArray(Alignment::Centered),
+            rows: self.arena.alloc_table_rows(&[row]),
+        })])
     }
 
     /// Parse a sequence of tokens, if the parser is not in an argument.
@@ -232,18 +348,13 @@ impl<'state, 'arena> Parser<'state, 'arena> {
     ) -> ParseResult<Vec<&'arena Node<'arena>>> {
         let mut nodes = Vec::new();
         let mut infix_frac: Option<(Vec<&'arena Node<'arena>>, bool, Option<InfixDelim>)> = None;
-        // Index in `nodes` where the current table cell starts. Outside of tables, this stays 0.
-        let mut cell_start = 0;
 
         let mut prev_class = prev_class;
         let old_tf = self.state.transform;
         let old_style = self.state.style;
 
         // Because we don't want to consume the end token, we just peek here.
-        while !sequence_end.matches(
-            self.tokens.peek().token(),
-            self.state.env.meaningful_newlines,
-        ) {
+        while !sequence_end.matches(self.tokens.peek().token(), self.state.env) {
             // Check whether we need to collect letters.
             let (class, target) = if let Some(collected) = self.merge_and_transform_letters()? {
                 collected
@@ -255,7 +366,6 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                         tokloc,
                         sequence_end,
                         &mut nodes,
-                        cell_start,
                         &mut infix_frac,
                     )? {
                         ControlFlow::SkipToken => continue,
@@ -266,23 +376,6 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 self.parse_token(cur_tokloc, ParseAs::Sequence, prev_class)?
             };
             prev_class = class;
-
-            if matches!(target, Node::ColumnSeparator | Node::RowSeparator { .. }) {
-                // In a table, each cell is its own group, so an infix fraction ends with the cell.
-                if let Some((numerator, with_line, delim)) = infix_frac.take() {
-                    let denominator = nodes.split_off(cell_start);
-                    let frac = self.infix_frac_node(&numerator, &denominator, with_line, delim);
-                    nodes.push(frac);
-                }
-                // Font switches like `\bf`, and the smaller style for the denominator of an
-                // infix fraction, also end with the cell.
-                self.state.transform = old_tf;
-                self.state.style = old_style;
-                // The separator can't take any sub- or superscripts; these start the next cell.
-                nodes.push(target);
-                cell_start = nodes.len();
-                continue;
-            }
 
             // Check if there are any superscripts or subscripts following the parsed node.
             let bounds = self.get_bounds(None)?.ensure_no_explicit_limits()?;
@@ -306,11 +399,9 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     nodes.push(node)
                 }
             }
-            // If there are superscripts or subscripts, we need to wrap the node we just got into
-            // one of the node types for superscripts and subscripts.
         }
         if let Some((numerator, with_line, delim)) = infix_frac {
-            let denominator = nodes.split_off(cell_start);
+            let denominator = mem::replace(&mut nodes, Vec::with_capacity(1));
             let frac = self.infix_frac_node(&numerator, &denominator, with_line, delim);
             nodes.push(frac);
         }
@@ -321,6 +412,134 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         self.state.transform = old_tf;
         self.state.style = old_style;
         Ok(nodes)
+    }
+
+    /// Parse the content of a table-like environment (the parser state must already have been
+    /// set up for the environment) into its rows and cells.
+    ///
+    /// The rows are separated by `\\` and the cells within a row by `&`. The `\end{...}` token
+    /// that ends the environment is not consumed. Rows may have different numbers of cells.
+    ///
+    /// With `numbered`, the rows are the rows of the equation, which carry the equation numbers.
+    fn parse_table_rows(
+        &mut self,
+        env_span: Span,
+        numbered: bool,
+    ) -> ParseResult<(&'arena [TableRow<'arena>], Env, Span)> {
+        let mut rows: Vec<TableRow<'arena>> = Vec::new();
+        let mut cells: Vec<TableCell<'arena>> = Vec::new();
+        // Loop over the rows of the table, until we reach a `\end{...}` or the end of input.
+        let end_token = loop {
+            // A `\hline`/`\hdashline` at the start of a row (whitespace is skipped by `peek`)
+            // becomes the top border of that row.
+            let border_top = if self.state.env.allow_hlines
+                && let Token::HLine(line_type) = *self.tokens.peek().token()
+            {
+                self.tokens.next()?; // Consume the token.
+                Some(line_type)
+            } else {
+                None
+            };
+            // `\shoveleft` or `\shoveright` at the start of a row becomes the "shove" of that row.
+            let shove = if self.state.env.allow_shove
+                && let Token::Shove(shove) = *self.tokens.peek().token()
+            {
+                self.tokens.next()?; // Consume the token.
+                Some(shove)
+            } else {
+                None
+            };
+
+            // Loop over the cells of the row, until we reach a `\\`, `\end{...}` or the end of input.
+            let end_token: Option<(Env, Span)> = 'cells: loop {
+                // A cell behaves like its own formula (i.e., begins with Open), except for the
+                // left-aligned columns (the 2nd, 4th, ...) of `align`-like environments: amsmath
+                // starts those with an empty atom (`{}`), so the spacing is computed as if the cell
+                // were preceded by a closing delimiter.
+                let prev_class = if self.state.env.alternating_columns && cells.len() % 2 == 1 {
+                    Class::Close
+                } else {
+                    Class::Open
+                };
+                let cell = self.parse_sequence(SequenceEnd::TableCell, prev_class, true)?;
+                let cell = semantic::enrich(self.arena, &cell);
+                cells.push(self.arena.push_slice(&cell));
+                // We don't know *why* the sequence ended, so we have to look at the next token to
+                // find out.
+                let (token, span) = self.next_token()?.into_parts();
+                match token {
+                    Token::NewColumn => {}
+                    Token::NewLine => {
+                        break 'cells None;
+                    }
+                    Token::End(env) => break 'cells Some((env, span)),
+                    _ => {
+                        // There should be no other way to end a cell.
+                        return Err(Box::new(LatexError(span.into(), LatexErrKind::Internal)));
+                    }
+                }
+            };
+
+            // In some environments, a `\\` right before `\end{...}` doesn't start a new row, so
+            // we drop the empty row that follows it. An `\hline` in that row is a line below the
+            // previous row instead.
+            if let Some(end_token) = end_token
+                && self.state.env.ignore_trailing_newline
+                && shove.is_none()
+                && matches!(cells.as_slice(), [cell] if cell.is_empty())
+                && let Some(prev_row) = rows.last_mut()
+            {
+                prev_row.border_bottom = border_top;
+                break end_token;
+            }
+
+            let label_info = if numbered {
+                self.finish_numbered_row(end_token.is_some(), env_span)?
+            } else {
+                None
+            };
+            rows.push(TableRow {
+                label_info,
+                border_top,
+                border_bottom: None,
+                shove,
+                cells: self.arena.alloc_table_cells(&cells),
+            });
+            cells.clear();
+
+            if let Some(end_token) = end_token {
+                break end_token;
+            }
+        };
+        Ok((self.arena.alloc_table_rows(&rows), end_token.0, end_token.1))
+    }
+
+    /// Determine the equation number and link target of the row of the equation that has just
+    /// ended. Without a display environment, the equation as a whole is its only row.
+    fn finish_numbered_row(
+        &mut self,
+        is_last_row: bool,
+        env_span: Span,
+    ) -> ParseResult<Option<RowLabelInfo<'arena>>> {
+        let Some(numbering) = &mut self.state.numbering else {
+            return Ok(None);
+        };
+        let equation_counter = &mut self.tokens.stores.global_state.equation_count;
+        let label_info = numbering
+            .finish_row(equation_counter, is_last_row, self.arena)
+            .map_err(|()| LatexError(env_span.into(), LatexErrKind::HardLimitExceeded))?;
+        if let Some(RowLabelInfo {
+            tag,
+            link_target: Some(label),
+        }) = label_info
+        {
+            self.tokens
+                .stores
+                .global_state
+                .label_map
+                .insert(KString::from_ref(label), KString::from_ref(tag.text));
+        }
+        Ok(label_info)
     }
 
     /// Build the fraction for an infix command like `\over` or `\choose`.
@@ -369,13 +588,12 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         tokspan: &TokSpan,
         sequence_end: SequenceEnd,
         collected_nodes: &mut Vec<&'arena Node<'arena>>,
-        cell_start: usize,
         infix_frac: &mut Option<(Vec<&'arena Node<'arena>>, bool, Option<InfixDelim>)>,
     ) -> ParseResult<ControlFlow> {
         let span = tokspan.span().into();
         let result: Result<(), LatexError> = match *tokspan.token() {
             Token::Eoi => {
-                if let SequenceEnd::EndToken(end_token) = sequence_end {
+                if let Some(end_token) = sequence_end.end_token() {
                     // The input has ended without the closing token.
                     Err(LatexError(span, LatexErrKind::UnclosedGroup(end_token)))
                 } else {
@@ -383,14 +601,14 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 }
             }
             Token::InfixGenFrac { with_line, delim } => {
+                // What follows is the denominator of a fraction, so it is not at the start of
+                // the equation anymore, even if the numerator is empty.
+                self.state.display_env.pass_start();
                 if infix_frac.is_none() {
-                    // In a table, the numerator only extends to the start of the current cell.
-                    let numerator = collected_nodes.split_off(cell_start);
-                    *infix_frac = Some((numerator, with_line, delim));
+                    *infix_frac = Some((mem::take(collected_nodes), with_line, delim));
                     // The numerator was already parsed in the surrounding style (we only
                     // learn it's a fraction here), but we can at least shrink the style
-                    // for the denominator. `parse_sequence` restores the style at the end
-                    // of the cell or on exit.
+                    // for the denominator. `parse_sequence` restores the style on exit.
                     self.state.style = self.state.style.shrink();
                     Ok(())
                 } else {
@@ -405,6 +623,8 @@ impl<'state, 'arena> Parser<'state, 'arena> {
             // argument.
             Token::NewLine if !self.state.env.meaningful_newlines => Ok(()),
             Token::TransformSwitch(tf) => {
+                // A display environment is not something that a switch can apply to.
+                self.state.display_env.pass_start();
                 self.state.transform = Some(tf);
                 Ok(())
             }
@@ -429,46 +649,65 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 Ok(())
             }
             Token::NoNumber => {
-                if let Some(numbered_state) = &mut self.state.env.numbered {
-                    numbered_state.suppress_next_number = true;
+                if !self.state.env.forbid_tag
+                    && let Some(numbering) = &mut self.state.numbering
+                {
+                    numbering.suppress_next_number = true;
                 }
                 Ok(())
             }
             Token::Tag { parenthesized } => {
-                let (tag_name, _) = self.parse_string_literal()?;
-                if let Some(numbered_state) = &mut self.state.env.numbered {
-                    numbered_state.custom_next_tag = Some(EquationTag {
-                        text: tag_name,
-                        parenthesized,
-                    });
-                    Ok(())
-                } else {
-                    Err(LatexError(
-                        span,
-                        LatexErrKind::CannotBeUsedHere {
-                            got: LimitedUsabilityToken::Tag,
-                            correct_place: Place::NumberedEnv,
-                        },
-                    ))
+                // The argument of `\tag` is in text mode. For now, we only keep the text
+                // itself and discard all style information.
+                let snippets = self.extract_text(None, None, true)?;
+                let mut builder = self.buffer.get_builder();
+                for TextSnippet(_style, _size, _voffset, text, _href) in snippets {
+                    builder.push_str(text);
+                }
+                let tag_name = builder.finish(self.arena);
+                let misplaced = |correct_place| LatexErrKind::CannotBeUsedHere {
+                    got: LimitedUsabilityToken::Tag,
+                    correct_place,
+                };
+                match &mut self.state.numbering {
+                    None => Err(LatexError(span, misplaced(Place::BlockEquation))),
+                    Some(_) if self.state.env.forbid_tag => {
+                        Err(LatexError(span, misplaced(Place::OutsideAligned)))
+                    }
+                    Some(numbering) if numbering.custom_next_tag.is_some() => {
+                        Err(LatexError(span, LatexErrKind::MoreThanOneTag))
+                    }
+                    Some(numbering) => {
+                        numbering.custom_next_tag = Some(EquationTag {
+                            text: tag_name,
+                            parenthesized,
+                        });
+                        // The tag belongs to the equation which we are in, so a display
+                        // environment cannot begin after it.
+                        self.state.display_env.pass_start();
+                        Ok(())
+                    }
                 }
             }
             Token::Label => {
-                let (label_name, _) = self.parse_string_literal()?;
-                if let Some(numbered_state) = &mut self.state.env.numbered {
-                    if numbered_state.label.is_some() {
-                        Err(LatexError(span, LatexErrKind::MoreThanOneLabel))
-                    } else {
-                        numbered_state.label = Some(label_name);
-                        Ok(())
-                    }
-                } else {
-                    Err(LatexError(
+                let (label_name, _) = self.parse_string_literal(false)?;
+                match &mut self.state.numbering {
+                    None => Err(LatexError(
                         span,
                         LatexErrKind::CannotBeUsedHere {
                             got: LimitedUsabilityToken::Label,
-                            correct_place: Place::NumberedEnv,
+                            correct_place: Place::BlockEquation,
                         },
-                    ))
+                    )),
+                    Some(numbering) if numbering.label.is_some() => {
+                        Err(LatexError(span, LatexErrKind::MoreThanOneLabel))
+                    }
+                    Some(numbering) => {
+                        numbering.label = Some(label_name);
+                        // As with `\tag`, a display environment cannot begin after this.
+                        self.state.display_env.pass_start();
+                        Ok(())
+                    }
                 }
             }
             _ => {
@@ -503,12 +742,29 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         parse_as: ParseAs,
         prev_class: Class,
     ) -> ParseResult<(Class, &'arena Node<'arena>)> {
+        // Whatever this token is, the start of the equation lies behind us once we are done
+        // with it, and already while we parse what it contains. The permission which held up
+        // to here is thus only valid for this token itself, or for the first token of its
+        // expansion, which takes its place.
+        let display_env = self.state.display_env.pass_start();
         let mut cur_tokloc = cur_tokloc;
         loop {
-            match self.parse_one_token(cur_tokloc, parse_as, prev_class)? {
+            match self.parse_one_token(cur_tokloc, parse_as, prev_class, display_env)? {
                 Parsed::Node(class, node) => return Ok((class, node)),
                 Parsed::Expansion => cur_tokloc = self.next_token(),
             }
+        }
+    }
+
+    /// Wrap the node in the given scripts, if there are any.
+    fn wrap_in_scripts(
+        &self,
+        node: &'arena Node<'arena>,
+        scripts: Bounds<'arena>,
+    ) -> &'arena Node<'arena> {
+        match scripts.try_wrap_node_subsup(node) {
+            Some(scripted) => self.commit(scripted),
+            None => node,
         }
     }
 
@@ -518,18 +774,13 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         cur_tokloc: ParseResult<TokSpan>,
         parse_as: ParseAs,
         prev_class: Class,
+        display_env: DisplayEnvPermission,
     ) -> ParseResult<Parsed<'arena>> {
         let (cur_token, span) = cur_tokloc?.into_parts();
         let mut class = Class::default();
-        let next_class = self.peek_class_token(parse_as.in_sequence())?;
-        let next_class = if self.state.right_boundary_hack && matches!(next_class, Class::End) {
-            Class::Default
-        } else {
-            next_class
-        };
         let node: Result<Node, LatexError> = match cur_token {
             Token::Digit(number) => 'digit: {
-                if let Some(MathVariant::Transform(tf)) = self.state.transform {
+                if let Some(tf) = self.state.transform.and_then(MathVariant::text_transform) {
                     break 'digit Ok(Node::IdentifierChar(
                         tf.transform(number.into(), false),
                         LetterAttr::Default,
@@ -566,16 +817,25 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 }
                 Ok(Node::Number(builder.finish(self.arena)))
             }
-            tok @ (Token::Letter(c, _) | Token::UprightLetter(c)) => {
-                let mut is_upright = matches!(tok, Token::UprightLetter(_));
+            tok @ (Token::Letter(_, _) | Token::UprightLetter(_, _) | Token::Symbol(_, _)) => {
+                let c: SuperChar = match tok {
+                    Token::Letter(c, _) | Token::UprightLetter(c, _) => c.into(),
+                    Token::Symbol(c, _) => c,
+                    _ => unreachable!(),
+                };
+                let mut is_upright = matches!(tok, Token::UprightLetter(_, _));
                 let mut with_tf = false;
-                let ch = if let Some(tf) = self.state.transform {
-                    match tf {
-                        MathVariant::Transform(tf) => {
+                // Symbols like `\alpha` are only affected by some variants.
+                let variant = self.state.transform.filter(|variant| {
+                    !matches!(tok, Token::Symbol(_, _)) || variant.applies_to_all_symbols()
+                });
+                let ch = if let Some(variant) = variant {
+                    match variant.text_transform() {
+                        Some(tf) => {
                             with_tf = true;
                             tf.transform(c, is_upright)
                         }
-                        MathVariant::Normal => {
+                        None => {
                             is_upright = true;
                             c
                         }
@@ -593,45 +853,67 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     },
                 ))
             }
-            Token::Relation(relation) => {
-                class = Class::Relation;
-                let attrs = relation_attrs(relation.category());
-                let (left, right) = self.state.relation_spacing(prev_class, next_class, false);
-                Ok(Node::Operator {
-                    op: relation.as_op(),
+            Token::Operator(operator) => {
+                // The scripts come before the look-ahead (see `parse_token_and_scripts`).
+                let (next_class, scripts) = self.get_next_class(parse_as)?;
+                let (new_class, node) =
+                    self.handle_operator(operator, parse_as, prev_class, next_class)?;
+                let node = self.wrap_in_scripts(node, scripts);
+                return Ok(Parsed::Node(new_class, node));
+            }
+            Token::OperatorWithLimits(op) => {
+                class = Class::Operator;
+                let has_movable_limits = matches!(op.category(), OpCategory::J);
+                let has_bounds = !matches!(op.category(), OpCategory::C);
+
+                let bounds_limits = if has_bounds {
+                    self.get_bounds(None)?
+                } else {
+                    BoundsWithLimits::default()
+                };
+
+                let bounds = bounds_limits.bounds;
+
+                let (left, right) = self.mathop_spacing(parse_as, prev_class, false)?;
+
+                let (use_underover, attrs) = match (bounds_limits.limits(), has_movable_limits) {
+                    (_, _) if bounds.is_trivial() => (false, OpAttrs::empty()),
+                    (None, has_movable_limits)
+                    | (Some(LimitsKind::Display), has_movable_limits @ true) => {
+                        (has_movable_limits, OpAttrs::empty())
+                    }
+                    (Some(LimitsKind::Display), false) => (true, OpAttrs::FORCE_MOVABLE_LIMITS),
+                    (Some(LimitsKind::Always), false) => (true, OpAttrs::empty()),
+                    (Some(LimitsKind::Always), true) => (true, OpAttrs::NO_MOVABLE_LIMITS),
+                    (Some(LimitsKind::Never), _) => (false, OpAttrs::empty()),
+                };
+
+                let target = self.commit(Node::Operator {
+                    op: op.as_op(),
                     attrs,
-                    roles: OpRoles::ROLE_INFIX,
+                    roles: match op.category() {
+                        OpCategory::C => OpRoles::ROLE_INFIX,
+                        OpCategory::H | OpCategory::J => OpRoles::ROLE_PREFIX,
+                        OpCategory::CJ => OpRoles::ROLE_INFIX | OpRoles::ROLE_PREFIX,
+                    },
                     left,
                     right,
                     size: None,
-                })
+                });
+
+                if use_underover {
+                    match bounds.try_wrap_node_underover(target) {
+                        Some(node) => Ok(node),
+                        None => return Ok(Parsed::Node(class, target)),
+                    }
+                } else {
+                    match bounds.try_wrap_node_subsup(target) {
+                        Some(node) => Ok(node),
+                        None => return Ok(Parsed::Node(class, target)),
+                    }
+                }
             }
-            Token::Punctuation(punc) => {
-                class = Class::Punctuation;
-                let (left, right) = self.state.punctuation_spacing(next_class, false);
-                Ok(Node::Operator {
-                    op: punc.as_op(),
-                    attrs: OpAttrs::empty(),
-                    // Punctuation separates formulas; it can't be, e.g., the argument of `\sin`.
-                    roles: OpRoles::ROLE_INFIX,
-                    left,
-                    right,
-                    size: None,
-                })
-            }
-            Token::ForcePunctuation(op) => {
-                class = Class::Punctuation;
-                let (left, right) = self.state.punctuation_spacing(next_class, true);
-                Ok(Node::Operator {
-                    op,
-                    attrs: OpAttrs::empty(),
-                    roles: OpRoles::ROLE_PREFIX | OpRoles::ROLE_INFIX | OpRoles::ROLE_POSTFIX,
-                    left,
-                    right,
-                    size: None,
-                })
-            }
-            Token::ForceOp(op, large) => {
+            Token::ForceOperatorWithLimits(op, large) => {
                 class = Class::Operator;
 
                 let bounds_with_limits = self.get_bounds(None)?;
@@ -673,123 +955,10 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     return Ok(Parsed::Node(class, target));
                 }
             }
-            Token::Ord(ord) => 'ord: {
-                if matches!(ord, symbol::VERTICAL_LINE)
-                    && let Some(vld) = self.state.vertical_line_def
-                {
-                    let mut attrs = OpAttrs::FORM_INFIX;
-                    // For vertical line, `form="infix"` implies relation spacing, so we can set
-                    // spacing to `None` in order to get relation spacing.
-                    let (stretchy, spacing) = match vld {
-                        VerticalLineDef::OpSpacingStretchy => (true, Some(MathSpacing::ThreeMu)),
-                        VerticalLineDef::RelSpacingStretchy => (true, None),
-                        VerticalLineDef::RelSpacing => (false, None),
-                    };
-                    // `form="infix"` also implies `stretchy="false"`, so we have to explicitly set
-                    // `stretchy="true"` if the vertical line is stretchy.
-                    if stretchy {
-                        attrs |= OpAttrs::STRETCHY_TRUE;
-                    }
-                    break 'ord Ok(Node::Operator {
-                        op: ord.as_op(),
-                        attrs,
-                        roles: OpRoles::ROLE_INFIX,
-                        left: spacing,
-                        right: spacing,
-                        size: None,
-                    });
-                }
-                let attrs = if matches!(
-                    ord.category(),
-                    OrdCategory::F
-                        | OrdCategory::G
-                        | OrdCategory::FG
-                        | OrdCategory::FGandForceDefault
-                ) {
-                    // Category F+G operators will stretch in pre- and postfix positions,
-                    // so we explicitly set the stretchy attribute to false to prevent that.
-                    OpAttrs::STRETCHY_FALSE
-                } else {
-                    OpAttrs::empty()
-                };
-                let (left, right) = if matches!(
-                    ord.category(),
-                    OrdCategory::KButUsedToBeB | OrdCategory::FGandForceDefault
-                ) {
-                    // Category B and ForceDefault have non-zero spacing.
-                    // We suppress this by setting the spacing to zero.
-                    (Some(MathSpacing::Zero), Some(MathSpacing::Zero))
-                } else {
-                    (None, None)
-                };
-                Ok(Node::Operator {
-                    op: ord.as_op(),
-                    roles: OpRoles::ROLE_INFIX,
-                    attrs,
-                    left,
-                    right,
-                    size: None,
-                })
-            }
-            Token::ForceOrd(op) => {
-                class = Class::Default;
-                Ok(Node::Operator {
-                    op,
-                    attrs: OpAttrs::empty(),
-                    roles: OpRoles::ROLE_INFIX,
-                    left: Some(MathSpacing::Zero),
-                    right: Some(MathSpacing::Zero),
-                    size: None,
-                })
-            }
-            Token::BinaryOp(binary_op) => {
-                let spacing = self.state.bin_op_spacing(
-                    parse_as.in_sequence(),
-                    prev_class,
-                    next_class,
-                    false,
-                );
-                class = if matches!(spacing, Some(MathSpacing::Zero)) {
-                    // If the spacing is zero, this operator behaves like an ordinary symbol in
-                    // terms of spacing.
-                    Class::Default
-                } else {
-                    Class::BinaryOp
-                };
-                Ok(Node::Operator {
-                    op: binary_op.as_op(),
-                    attrs: OpAttrs::empty(),
-                    roles: OpRoles::ROLE_INFIX,
-                    left: spacing,
-                    right: spacing,
-                    size: None,
-                })
-            }
-            Token::ForceBinaryOp(op) => {
-                let spacing =
-                    self.state
-                        .bin_op_spacing(parse_as.in_sequence(), prev_class, next_class, true);
-                class = if matches!(spacing, Some(MathSpacing::Zero)) {
-                    // If the spacing is zero, this operator behaves like an ordinary symbol in
-                    // terms of spacing.
-                    Class::Default
-                } else {
-                    Class::BinaryOp
-                };
-                Ok(Node::Operator {
-                    op,
-                    attrs: OpAttrs::empty(),
-                    roles: OpRoles::ROLE_INFIX,
-                    left: spacing,
-                    right: spacing,
-                    size: None,
-                })
-            }
             Token::MathClass(kind) => {
                 let tok_span = self.next_token()?;
-                let (_, node) = self.parse_token(Ok(tok_span), parse_as, prev_class)?;
-                // Recompute the next class:
-                let next_class = self.peek_class_token(parse_as.in_sequence())?;
+                let (_, node) = self.parse_token(Ok(tok_span), ParseAs::Arg, prev_class)?;
+                let (next_class, scripts) = self.get_next_class(parse_as)?;
                 let (left, right) = match kind {
                     MathClassKind::Ord => {
                         class = Class::Default;
@@ -802,7 +971,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     MathClassKind::Bin => {
                         class = Class::BinaryOp;
                         let spacing = self.state.bin_op_spacing(
-                            parse_as.in_sequence(),
+                            parse_as.requires_spacing(),
                             prev_class,
                             next_class,
                             true,
@@ -830,7 +999,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                         self.state.mathinner_spacing(prev_class, next_class, true)
                     }
                 };
-                match *node {
+                let spaced = match *node {
                     Node::Operator {
                         op,
                         attrs,
@@ -838,14 +1007,14 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                         size,
                         left: _,
                         right: _,
-                    } => Ok(Node::Operator {
+                    } => Node::Operator {
                         op,
                         attrs: attrs | OpAttrs::STRETCHY_FALSE,
                         roles,
                         left,
                         right,
                         size,
-                    }),
+                    },
                     Node::Row {
                         nodes: [],
                         attrs:
@@ -854,7 +1023,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                                 style: None,
                                 math_shift_compact: false,
                             },
-                    } => Ok(Node::Operator {
+                    } => Node::Operator {
                         // An empty `<mo></mo>` produces no spacing in Firefox
                         op: const { symbol::INVISIBLE_SEPARATOR.as_op() },
                         attrs: OpAttrs::empty(),
@@ -862,40 +1031,18 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                         left,
                         right,
                         size: None,
-                    }),
-                    _ => Ok(Node::Padded {
+                    },
+                    _ => Node::Padded {
                         node,
                         width_0: false,
                         height_0: false,
                         left,
                         right,
                         voffset: None,
-                    }),
-                }
-            }
-            Token::Inner(op) => {
-                class = Class::Inner;
-                let (left, right) = self.state.mathinner_spacing(prev_class, next_class, false);
-                Ok(Node::Operator {
-                    op: op.as_op(),
-                    attrs: OpAttrs::empty(),
-                    roles: OpRoles::ROLE_INFIX | OpRoles::ROLE_PREFIX | OpRoles::ROLE_POSTFIX,
-                    left,
-                    right,
-                    size: None,
-                })
-            }
-            Token::ForceMathInner(op) => {
-                class = Class::Inner;
-                let (left, right) = self.state.mathinner_spacing(prev_class, next_class, true);
-                Ok(Node::Operator {
-                    op,
-                    attrs: OpAttrs::empty(),
-                    roles: OpRoles::empty(),
-                    left,
-                    right,
-                    size: None,
-                })
+                    },
+                };
+                let target = self.commit(spaced);
+                return Ok(Parsed::Node(class, self.wrap_in_scripts(target, scripts)));
             }
             Token::Enclose(notation) => {
                 let content = self.parse_next(ParseAs::ArgWithSpace)?;
@@ -907,7 +1054,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 Ok(Node::Space(space))
             }
             Token::CustomSpace(kind) => {
-                let (length, span) = self.parse_string_literal()?;
+                let (length, span) = self.parse_string_literal(false)?;
                 let trimmed = length.trim_ascii();
                 match parse_length_specification(trimmed) {
                     Some((space, unit, is_math_unit)) => {
@@ -1018,7 +1165,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 }
                 let open = get_delimiter(self)?;
                 let close = get_delimiter(self)?;
-                let (length, span) = self.parse_string_literal()?;
+                let (length, span) = self.parse_string_literal(false)?;
                 let lt = match length.trim_ascii() {
                     "" => Length::none(),
                     decimal => {
@@ -1093,17 +1240,40 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 let old_style = mem::replace(&mut self.state.style, Style::Script);
                 let symbol = self.parse_next(ParseAs::Arg)?;
                 self.state.style = old_style;
-                let token = self.next_token();
+                let token = self.next_token()?;
                 let old_boundary_hack = mem::replace(&mut self.state.right_boundary_hack, true);
-                let (cls, target) =
-                    self.parse_token(token, ParseAs::ContinueSequence, prev_class)?;
-                self.state.right_boundary_hack = old_boundary_hack;
-                class = cls;
-                if matches!(cur_token, Token::Overset) {
-                    Ok(Node::Over { symbol, target })
+                // The target's spacing is determined as if it were in the sequence, so its
+                // scripts are parsed along with it; they go onto the whole construct below.
+                let (new_class, target, scripts) = if let Token::Operator(operator) = token.token()
+                {
+                    let (next_class, scripts) = self.get_next_class(parse_as)?;
+                    let (new_class, node) = self.handle_operator(
+                        *operator,
+                        ParseAs::ContinueSequence,
+                        prev_class,
+                        next_class,
+                    )?;
+                    (new_class, node, scripts)
                 } else {
-                    Ok(Node::Under { symbol, target })
-                }
+                    // As an argument, the whole construct has no neighbors, so neither does
+                    // the target.
+                    let target_parse_as = if parse_as.in_sequence() {
+                        ParseAs::ContinueSequence
+                    } else {
+                        parse_as
+                    };
+                    let (new_class, target) =
+                        self.parse_token(Ok(token), target_parse_as, prev_class)?;
+                    (new_class, target, Bounds::default())
+                };
+                self.state.right_boundary_hack = old_boundary_hack;
+                class = new_class;
+                let node = self.commit(if matches!(cur_token, Token::Overset) {
+                    Node::Over { symbol, target }
+                } else {
+                    Node::Under { symbol, target }
+                });
+                return Ok(Parsed::Node(class, self.wrap_in_scripts(node, scripts)));
             }
             Token::OverUnderBrace(x, is_over) => {
                 let target = self.parse_next(ParseAs::ArgWithSpace)?;
@@ -1112,8 +1282,8 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 } else {
                     Node::UnderAccent(x.as_op(), OpAttrs::empty(), target)
                 };
-                if (is_over && matches!(self.tokens.peek().token(), Token::Circumflex))
-                    || (!is_over && matches!(self.tokens.peek().token(), Token::Underscore))
+                if (is_over && matches!(self.tokens.peek().token(), Token::Superscript))
+                    || (!is_over && matches!(self.tokens.peek().token(), Token::Subscript))
                 {
                     let target = self.commit(base);
                     self.next_token()?; // Discard the circumflex or underscore token.
@@ -1136,58 +1306,6 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     Ok(base)
                 }
             }
-            Token::Op(op) => {
-                class = Class::Operator;
-                let has_movable_limits = matches!(op.category(), OpCategory::J);
-                let has_bounds = !matches!(op.category(), OpCategory::C);
-
-                let bounds_limits = if has_bounds {
-                    self.get_bounds(None)?
-                } else {
-                    BoundsWithLimits::default()
-                };
-
-                let bounds = bounds_limits.bounds;
-
-                let (left, right) = self.mathop_spacing(parse_as, prev_class, false)?;
-
-                let (use_underover, attrs) = match (bounds_limits.limits(), has_movable_limits) {
-                    (_, _) if bounds.is_trivial() => (false, OpAttrs::empty()),
-                    (None, has_movable_limits)
-                    | (Some(LimitsKind::Display), has_movable_limits @ true) => {
-                        (has_movable_limits, OpAttrs::empty())
-                    }
-                    (Some(LimitsKind::Display), false) => (true, OpAttrs::FORCE_MOVABLE_LIMITS),
-                    (Some(LimitsKind::Always), false) => (true, OpAttrs::empty()),
-                    (Some(LimitsKind::Always), true) => (true, OpAttrs::NO_MOVABLE_LIMITS),
-                    (Some(LimitsKind::Never), _) => (false, OpAttrs::empty()),
-                };
-
-                let target = self.commit(Node::Operator {
-                    op: op.as_op(),
-                    attrs,
-                    roles: match op.category() {
-                        OpCategory::C => OpRoles::ROLE_INFIX,
-                        OpCategory::H | OpCategory::J => OpRoles::ROLE_PREFIX,
-                        OpCategory::CJ => OpRoles::ROLE_INFIX | OpRoles::ROLE_PREFIX,
-                    },
-                    left,
-                    right,
-                    size: None,
-                });
-
-                if use_underover {
-                    match bounds.try_wrap_node_underover(target) {
-                        Some(node) => Ok(node),
-                        None => return Ok(Parsed::Node(class, target)),
-                    }
-                } else {
-                    match bounds.try_wrap_node_subsup(target) {
-                        Some(node) => Ok(node),
-                        None => return Ok(Parsed::Node(class, target)),
-                    }
-                }
-            }
             ref tok @ (Token::PseudoOperator(name) | Token::PseudoOperatorLimits(name)) => {
                 class = Class::Operator;
                 let bounds_limits = self.get_bounds(None)?;
@@ -1202,8 +1320,14 @@ impl<'state, 'arena> Parser<'state, 'arena> {
 
                 // Compute spacing after getting the bounds, so that we don't
                 // consider tokens that are part of the bounds for spacing calculations.
-                let (left, right) = self.mathop_spacing(parse_as, prev_class, true)?;
-                let target = self.commit(Node::PseudoOp { left, right, name });
+                let target = if parse_as.in_sequence() {
+                    let (left, right) = self.mathop_spacing(parse_as, prev_class, true)?;
+                    self.commit(Node::PseudoOp { left, right, name })
+                } else {
+                    // A lone argument has no neighbors to be spaced from and nothing that
+                    // it could be applied to, so it is just the name of the operator.
+                    self.commit(semantic::operator_name_identifier(name))
+                };
 
                 if use_underover {
                     match bounds.try_wrap_node_underover(target) {
@@ -1222,8 +1346,31 @@ impl<'state, 'arena> Parser<'state, 'arena> {
 
                 let tok_span = self.next_token()?;
                 let new_span = tok_span.span();
-                let (cls, node) = self.parse_token(Ok(tok_span), parse_as, prev_class)?;
-                class = cls;
+                // Operators need to know the next class for spacing, so we retrieve that here.
+                // This also means we have to handle the sub-/superscripts later.
+                let (new_class, node, scripts) = if let Token::Operator(operator) = tok_span.token()
+                {
+                    let (next_class, scripts) = self.get_next_class(parse_as)?;
+                    let (new_class, node) = self.handle_operator(
+                        *operator,
+                        ParseAs::ContinueSequence,
+                        prev_class,
+                        next_class,
+                    )?;
+                    (new_class, node, scripts)
+                } else {
+                    // As an argument, the whole construct has no neighbors, so neither does
+                    // the target.
+                    let target_parse_as = if parse_as.in_sequence() {
+                        ParseAs::ContinueSequence
+                    } else {
+                        parse_as
+                    };
+                    let (new_class, target) =
+                        self.parse_token(Ok(tok_span), target_parse_as, prev_class)?;
+                    (new_class, target, Bounds::default())
+                };
+                class = new_class;
 
                 /// Helper for `Node::PseudoOp` and `Node::IdentifierStr` below.
                 /// Finds the byte offset of the location immediately after the
@@ -1252,7 +1399,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     }
                 }
 
-                match *node {
+                let overlaid = match *node {
                     Node::Operator {
                         op,
                         attrs,
@@ -1295,11 +1442,17 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     }
 
                     _ => Err(LatexError(new_span.into(), LatexErrKind::ExpectedRelation)),
+                };
+                if scripts.is_trivial() {
+                    overlaid
+                } else {
+                    let target = self.commit(overlaid?);
+                    return Ok(Parsed::Node(class, self.wrap_in_scripts(target, scripts)));
                 }
             }
             Token::Transform(tf) => {
                 let old_tf = self.state.transform.replace(tf);
-                let mut content = self.parse_next(ParseAs::Arg)?;
+                let mut content = self.parse_next(ParseAs::ArgWithSpace)?;
                 self.state.transform = old_tf;
                 if parse_as.in_sequence() {
                     // Rewrite the pseudo operator *now* before we see the arguments.
@@ -1323,45 +1476,6 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 span.into(),
                 LatexErrKind::CannotBeUsedAsArgument,
             )),
-            Token::ForceRelation(op) => {
-                class = Class::Relation;
-                let (left, right) = if parse_as.in_sequence() {
-                    self.state.relation_spacing(prev_class, next_class, true)
-                } else {
-                    // Don't add spacing if we are in an argument.
-                    (None, None)
-                };
-                Ok(Node::Operator {
-                    op,
-                    attrs: OpAttrs::empty(),
-                    roles: OpRoles::ROLE_INFIX,
-                    left,
-                    right,
-                    size: None,
-                })
-            }
-            Token::ForceOpen(op, _) => {
-                class = Class::Open;
-                Ok(Node::Operator {
-                    op,
-                    attrs: OpAttrs::FORM_PREFIX,
-                    roles: OpRoles::ROLE_OPEN,
-                    left: Some(MathSpacing::Zero),
-                    right: Some(MathSpacing::Zero),
-                    size: None,
-                })
-            }
-            Token::ForceClose(op, _) => {
-                class = Class::Close;
-                Ok(Node::Operator {
-                    op,
-                    attrs: OpAttrs::FORM_POSTFIX,
-                    roles: OpRoles::ROLE_CLOSE,
-                    left: Some(MathSpacing::Zero),
-                    right: Some(MathSpacing::Zero),
-                    size: None,
-                })
-            }
             Token::GroupBegin => {
                 let content = self.parse_nested_sequence(
                     EndToken::GroupClose,
@@ -1386,51 +1500,6 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     }
                 }
                 return Ok(Parsed::Node(Class::Default, node));
-            }
-            ref tok @ (Token::Open(paren) | Token::Close(paren)) => {
-                let open = matches!(tok, Token::Open(_));
-                if open {
-                    class = Class::Open;
-                }
-                let mut attrs = if matches!(
-                    paren.category(),
-                    OrdCategory::FG | OrdCategory::FGandForceDefault | OrdCategory::DE
-                ) {
-                    // For these categories of symbol, both prefix and postfix forms exist, so we
-                    // explicitly set the form attributes based on the token type (Open vs Close).
-                    // For `FGandForceDefault`, the form attribute also affects spacing.
-                    if open {
-                        OpAttrs::FORM_PREFIX
-                    } else {
-                        OpAttrs::FORM_POSTFIX
-                    }
-                } else {
-                    OpAttrs::empty()
-                };
-                if matches!(
-                    paren.category(),
-                    OrdCategory::F
-                        | OrdCategory::G
-                        | OrdCategory::FG
-                        | OrdCategory::FGandForceDefault
-                ) {
-                    // Symbols from these categories are automatically stretchy,
-                    // so we have to explicitly disable that here.
-                    attrs |= OpAttrs::STRETCHY_FALSE;
-                }
-                let roles = if open {
-                    OpRoles::ROLE_OPEN
-                } else {
-                    OpRoles::ROLE_CLOSE
-                };
-                Ok(Node::Operator {
-                    op: paren.as_op(),
-                    attrs,
-                    roles,
-                    left: None,
-                    right: None,
-                    size: None,
-                })
             }
             Token::SquareBracketOpen => {
                 class = Class::Open;
@@ -1514,25 +1583,25 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 };
                 // Determine form and spacing attributes based on paren_type
                 // and delimiter spacing.
-                let (left, right) = if matches!(paren_type, Some(ParenType::Middle)) {
-                    // We need to achieve relation spacing here.
-                    let next_class = self.peek_class_token(parse_as.in_sequence())?;
+                let (left, right, scripts) = if matches!(paren_type, Some(ParenType::Middle)) {
+                    let (next_class, scripts) = self.get_next_class(parse_as)?;
                     if matches!(paren.spacing, DelimiterSpacing::InfixRelation) {
                         attrs |= OpAttrs::FORM_INFIX;
                     }
-                    self.state.relation_spacing(
+                    let (left, right) = self.state.relation_spacing(
                         prev_class,
                         next_class,
                         !matches!(
                             paren.spacing,
                             DelimiterSpacing::InfixRelation | DelimiterSpacing::Relation
                         ),
-                    )
+                    );
+                    (left, right, scripts)
                 } else {
                     // We need to achieve open/close spacing here (i.e., zero spacing)
                     // If the delimiter has relation spacing only in infix positions, then we can
                     // get spacing to zero by setting the form attributes.
-                    if let Some(paren_type) = paren_type
+                    let (left, right) = if let Some(paren_type) = paren_type
                         && matches!(paren.spacing, DelimiterSpacing::InfixRelation)
                     {
                         // We already handled the spacing for middle delimiters above, so we only
@@ -1552,21 +1621,23 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                         (Some(MathSpacing::Zero), Some(MathSpacing::Zero))
                     } else {
                         (None, None)
-                    }
+                    };
+                    (left, right, Bounds::default())
                 };
-                Ok(Node::Operator {
+                let target = self.commit(Node::Operator {
                     op: paren.as_op(),
                     attrs,
                     roles,
                     size: Some(size),
                     left,
                     right,
-                })
+                });
+                return Ok(Parsed::Node(class, self.wrap_in_scripts(target, scripts)));
             }
             Token::Begin(env) => 'begin_env: {
                 let spec = if matches!(env, Env::Array | Env::DArray | Env::Subarray) {
                     // Parse the array options.
-                    let (options, span) = self.parse_string_literal()?;
+                    let (options, span) = self.parse_string_literal(false)?;
                     let Some(mut spec) = parse_column_specification(options, self.arena) else {
                         break 'begin_env Err(LatexError(
                             span,
@@ -1581,56 +1652,48 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     None
                 };
 
-                // A `\hline`/`\hdashline` directly at the start of the environment becomes the top
-                // border of the whole table.
-                let border_top = if env.allows_hlines()
-                    && let Token::HLine(line_type) = *self.tokens.peek().token()
-                {
-                    self.tokens.next()?;
-                    Some(line_type)
-                } else {
-                    None
-                };
-                let initial_shove = if env.allows_shove()
-                    && let Token::Shove(shove) = *self.tokens.peek().token()
-                {
-                    self.tokens.next()?;
-                    Some(shove)
-                } else {
-                    None
-                };
+                let array_spec = spec.map(|spec| self.arena.alloc_array_spec(spec));
 
-                // For arrays, the top border is stored in the array spec, which already carries
-                // the borders coming from the column specification.
-                let array_spec = spec.map(|mut spec| {
-                    spec.border_top = border_top;
-                    self.arena.alloc_array_spec(spec)
-                });
+                // Like switch-like commands, an environment can only be used in a sequence.
+                if !parse_as.in_sequence() {
+                    break 'begin_env Err(LatexError(
+                        span.into(),
+                        LatexErrKind::CannotBeUsedAsArgument,
+                    ));
+                }
 
+                // A display environment is a whole equation, so it can only be the first
+                // thing in a block equation, which also rules out any kind of nesting.
+                if env.is_display_env() {
+                    let err_kind = match display_env {
+                        DisplayEnvPermission::Allowed => None,
+                        DisplayEnvPermission::NotAtStart => {
+                            Some(LatexErrKind::DisplayEnvNotAtStart(env))
+                        }
+                        DisplayEnvPermission::InlineMath => {
+                            Some(LatexErrKind::DisplayEnvInInlineMath(env))
+                        }
+                    };
+                    if let Some(err_kind) = err_kind {
+                        break 'begin_env Err(LatexError(span.into(), err_kind));
+                    }
+                    // From here on, it is the rows of the environment which are numbered.
+                    let tags = self.tokens.stores.parser_cfg.tags;
+                    self.state.numbering = Some(env.numbering(tags));
+                }
+
+                let mut env_state = env.new_state();
+                env_state.forbid_tag |= self.state.env.forbid_tag;
                 let old_style = mem::replace(&mut self.state.style, env.style());
-                let old_env_state = mem::replace(&mut self.state.env, env.new_state());
+                let old_env_state = mem::replace(&mut self.state.env, env_state);
 
-                let content = self.arena.push_slice(&self.parse_sequence_if_in_sequence(
-                    parse_as,
-                    span,
-                    SequenceEnd::EndToken(EndToken::End),
-                    Class::Open,
-                    true, // keep_end_token
-                )?);
+                let (rows, end_env, end_span) =
+                    self.parse_table_rows(span, env.is_display_env())?;
 
                 self.state.style = old_style;
-                let env_state = mem::replace(&mut self.state.env, old_env_state);
-                let numbered_state = env_state.numbered;
+                self.state.env = old_env_state;
 
-                // Get the \end{env} token in order to verify that it matches the \begin{env}.
-                let (end_env, end_span) = self.next_token()?.into_parts();
-                let Token::End(end_env) = end_env else {
-                    // This should never happen because `parse_sequence` should have
-                    // stopped at the `\end` token.
-                    // We report an internal error here.
-                    break 'begin_env Err(LatexError(end_span.into(), LatexErrKind::Internal));
-                };
-
+                // Verity that the \end{env} token matches the \begin{env}.
                 if end_env != env {
                     break 'begin_env Err(LatexError(
                         end_span.into(),
@@ -1641,53 +1704,37 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     ));
                 }
 
-                let (last_row_info, num_rows) = if let Some(mut n) = numbered_state {
-                    match n.next_equation_tag(
-                        &mut self.tokens.stores.global_state.equation_count,
-                        true,
-                        self.arena,
-                    ) {
-                        Ok(tag) => {
-                            let link_target = n.label.take();
-                            let info = if let Some(tag) = tag {
-                                if let Some(label) = link_target {
-                                    self.tokens.stores.global_state.label_map.insert(
-                                        KString::from_ref(label),
-                                        KString::from_ref(tag.text),
-                                    );
-                                }
-                                Some(
-                                    self.arena
-                                        .alloc_row_label_info(RowLabelInfo { tag, link_target }),
-                                )
-                            } else {
-                                None
-                            };
-                            (info, n.num_rows)
-                        }
-                        Err(()) => {
-                            break 'begin_env Err(LatexError(
-                                span.into(),
-                                LatexErrKind::HardLimitExceeded,
-                            ));
-                        }
+                // A display environment also has to be the last thing in the equation. It began
+                // at the start of the top-level sequence, so only the end of the input may follow.
+                if env.is_display_env() {
+                    let next = self.tokens.peek();
+                    if !matches!(next.token(), Token::Eoi) {
+                        break 'begin_env Err(LatexError(
+                            next.span().into(),
+                            LatexErrKind::ContentAfterDisplayEnv(env),
+                        ));
                     }
-                } else {
-                    (None, None)
-                };
-                let node = env.construct_node(
-                    content,
-                    array_spec,
-                    last_row_info,
-                    num_rows,
-                    border_top,
-                    initial_shove,
-                );
+                    // The environment is the whole equation and has done the numbering, so
+                    // the equation doesn't get a number of its own (see `number_top_level`).
+                    self.state.numbering = None;
+                }
+
+                let node = env.construct_node(rows, array_spec);
                 if let Some((open, close)) = env.delimiters() {
                     // Like `\left...\right`, this is a `mathinner` atom.
                     class = Class::Inner;
                     let content = vec![self.commit(node)];
                     Ok(self.inner_fence(content, open, close, parse_as, prev_class)?)
+                } else if matches!(env, Env::SmallMatrix) {
+                    // amsmath puts a `\,` on both sides of a `smallmatrix`. Unlike the
+                    // content of the matrix, the spaces scale with the style outside of it.
+                    class = Class::Close;
+                    let thin_space = self.commit(Node::Space(LatexUnit::Mu.length_with_unit(3.0)));
+                    let table = self.commit(node);
+                    Ok(Node::Row {
+                        nodes: self.arena.push_slice(&[thin_space, table, thin_space]),
+                        attrs: RowAttrs::DEFAULT,
+                    })
                 } else {
                     class = Class::Close;
                     Ok(node)
@@ -1697,7 +1744,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 class = Class::Operator;
                 let snippets = self.extract_text(None, None, false)?;
                 let mut builder = self.buffer.get_builder();
-                for TextSnippet(_style, _size, _voffset, text) in snippets {
+                for TextSnippet(_style, _size, _voffset, text, _href) in snippets {
                     builder.push_str(text);
                 }
                 let letters = builder.finish(self.arena);
@@ -1709,12 +1756,17 @@ impl<'state, 'arena> Parser<'state, 'arena> {
 
                 // Compute spacing after getting the bounds, so that we don't
                 // consider tokens that are part of the bounds for spacing calculations.
-                let (left, right) = self.mathop_spacing(parse_as, prev_class, true)?;
-                let op = self.commit(Node::PseudoOp {
-                    left,
-                    right,
-                    name: letters,
-                });
+                let op = if parse_as.in_sequence() {
+                    let (left, right) = self.mathop_spacing(parse_as, prev_class, true)?;
+                    self.commit(Node::PseudoOp {
+                        left,
+                        right,
+                        name: letters,
+                    })
+                } else {
+                    // See `Token::PseudoOperator` above.
+                    self.commit(semantic::operator_name_identifier(letters))
+                };
 
                 if use_underover {
                     match bounds.try_wrap_node_underover(op) {
@@ -1732,29 +1784,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 let snippets = self.extract_text(transform, None, true)?;
                 let nodes = snippets
                     .into_iter()
-                    .map(|TextSnippet(text_style, text_size, text_voffset, text)| {
-                        let text_node = Node::Text {
-                            text_style,
-                            text_size,
-                            text,
-                        };
-                        let voffset = text_voffset
-                            .as_ref()
-                            .filter(|voffset| **voffset != LengthSet::zero())
-                            .map(|tv| self.arena.alloc_length_set(*tv));
-                        self.commit(if voffset.is_some() {
-                            Node::Padded {
-                                node: self.commit(text_node),
-                                width_0: false,
-                                height_0: false,
-                                left: None,
-                                right: None,
-                                voffset,
-                            }
-                        } else {
-                            text_node
-                        })
-                    })
+                    .map(|snippet| self.text_snippet_to_node(snippet))
                     .collect::<Vec<_>>();
                 return Ok(Parsed::Node(
                     Class::Close,
@@ -1762,7 +1792,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 ));
             }
             Token::RaiseBox => {
-                let (initial_voffset_str, span) = self.parse_string_literal()?;
+                let (initial_voffset_str, span) = self.parse_string_literal(false)?;
                 let initial_voffset = match parse_length_specification(initial_voffset_str) {
                     Some((voffset, unit, is_math_unit)) => {
                         if is_math_unit {
@@ -1786,29 +1816,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 let snippets = self.extract_text(None, Some(initial_voffset), true)?;
                 let nodes = snippets
                     .into_iter()
-                    .map(|TextSnippet(text_style, text_size, text_voffset, text)| {
-                        let voffset = text_voffset
-                            .filter(|voffset| *voffset != LengthSet::zero())
-                            .as_ref()
-                            .map(|tv| self.arena.alloc_length_set(*tv));
-                        let text_node = Node::Text {
-                            text_style,
-                            text_size,
-                            text,
-                        };
-                        self.commit(if voffset.is_some() {
-                            Node::Padded {
-                                node: self.commit(text_node),
-                                width_0: false,
-                                height_0: false,
-                                left: None,
-                                right: None,
-                                voffset,
-                            }
-                        } else {
-                            text_node
-                        })
-                    })
+                    .map(|snippet| self.text_snippet_to_node(snippet))
                     .collect::<Vec<_>>();
                 return Ok(Parsed::Node(
                     Class::Close,
@@ -1816,26 +1824,21 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 ));
             }
             Token::NewColumn => {
-                if !self.state.env.allow_columns {
-                    Err(LatexError(
-                        span.into(),
-                        LatexErrKind::CannotBeUsedHere {
-                            got: LimitedUsabilityToken::Ampersand,
-                            correct_place: Place::TableEnv,
-                        },
-                    ))
-                } else if self.state.env.nested || !matches!(parse_as, ParseAs::Sequence) {
-                    Err(LatexError(
-                        span.into(),
-                        LatexErrKind::CannotBeUsedHere {
-                            got: LimitedUsabilityToken::Ampersand,
-                            correct_place: Place::TableEnvTopLevel,
-                        },
-                    ))
+                // At the top level of a table cell, `&` ends the cell (see `parse_table_rows`)
+                // before it can reach this point, so here it is always misplaced: either in an
+                // environment without columns, or in a group or an argument within a cell.
+                let correct_place = if self.state.env.allow_columns {
+                    Place::TableEnvTopLevel
                 } else {
-                    class = Class::Close;
-                    Ok(Node::ColumnSeparator)
-                }
+                    Place::TableEnv
+                };
+                Err(LatexError(
+                    span.into(),
+                    LatexErrKind::CannotBeUsedHere {
+                        got: LimitedUsabilityToken::Ampersand,
+                        correct_place,
+                    },
+                ))
             }
             tok @ (Token::HLine(_) | Token::Shove(_) | Token::Limits(_)) => {
                 let (got, correct_place) = match tok {
@@ -1849,97 +1852,26 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     LatexErrKind::CannotBeUsedHere { got, correct_place },
                 ))
             }
-            Token::NewLine => 'new_line: {
+            Token::NewLine => {
                 if !self.state.env.meaningful_newlines {
                     // In a sequence, this is already skipped in `handle_tokens_without_output`,
                     // so we only get here in an argument.
-                    break 'new_line Ok(Node::EMPTY_ROW);
-                }
-                class = Class::Open;
-                if self.state.env.nested || !matches!(parse_as, ParseAs::Sequence) {
-                    break 'new_line Err(LatexError(
+                    Ok(Node::EMPTY_ROW)
+                } else {
+                    // At the top level of a table cell, `\\` ends the cell (see
+                    // `parse_table_rows`) before it can reach this point, so here it is always
+                    // misplaced: in a group or an argument within a cell.
+                    Err(LatexError(
                         span.into(),
                         LatexErrKind::CannotBeUsedHere {
                             got: LimitedUsabilityToken::NewLine,
                             correct_place: Place::TableEnvTopLevel,
                         },
-                    ));
-                }
-                // A `\hline`/`\hdashline` directly after the `\\` (whitespace is skipped by `peek`)
-                // becomes the top border of the row that follows. Only legal inside an array or
-                // matrix; elsewhere it falls through to the `Token::HLine` error arm.
-                let border_top = if self.state.env.allow_hlines
-                    && let Token::HLine(line_type) = *self.tokens.peek().token()
-                {
-                    self.tokens.next()?;
-                    Some(line_type)
-                } else {
-                    None
-                };
-                // A `\shoveleft` or `\shoveright` after a `\\` becomes the "shove" of the row that
-                // follows.
-                let shove = if self.state.env.allow_shove
-                    && let Token::Shove(shove) = *self.tokens.peek().token()
-                {
-                    self.tokens.next()?;
-                    Some(shove)
-                } else {
-                    None
-                };
-                if let Some(numbered_state) = &mut self.state.env.numbered {
-                    if let Some(row_counter) = &mut numbered_state.num_rows {
-                        match row_counter.checked_add(1) {
-                            Some(new_counter) => {
-                                *row_counter = new_counter;
-                            }
-                            None => {
-                                break 'new_line Err(LatexError(
-                                    span.into(),
-                                    LatexErrKind::HardLimitExceeded,
-                                ));
-                            }
-                        }
-                    }
-                    match numbered_state.next_equation_tag(
-                        &mut self.tokens.stores.global_state.equation_count,
-                        false,
-                        self.arena,
-                    ) {
-                        Ok(tag) => {
-                            let link_target = numbered_state.label.take();
-                            let label_info = if let Some(tag) = tag {
-                                if let Some(label) = link_target {
-                                    self.tokens.stores.global_state.label_map.insert(
-                                        KString::from_ref(label),
-                                        KString::from_ref(tag.text),
-                                    );
-                                }
-                                Some(
-                                    self.arena
-                                        .alloc_row_label_info(RowLabelInfo { tag, link_target }),
-                                )
-                            } else {
-                                // If we don't have a tag, we're not setting a link target either
-                                None
-                            };
-                            Ok(Node::RowSeparator {
-                                label_info,
-                                border_top,
-                                shove,
-                            })
-                        }
-                        Err(()) => Err(LatexError(span.into(), LatexErrKind::HardLimitExceeded)),
-                    }
-                } else {
-                    Ok(Node::RowSeparator {
-                        label_info: None,
-                        border_top,
-                        shove,
-                    })
+                    ))
                 }
             }
             Token::EqRef => {
-                let (label_name, _) = self.parse_string_literal()?;
+                let (label_name, _) = self.parse_string_literal(false)?;
                 Ok(Node::EqRef(label_name))
             }
             Token::Cramped => {
@@ -1995,7 +1927,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                         let next = self.tokens.next();
                         match next.as_ref().map(TokSpan::token) {
                             Ok(Token::Letter(c, _)) => {
-                                type_name_builder.push_superchar(*c);
+                                type_name_builder.push_char(*c);
                             }
                             Ok(Token::SquareBracketClose) => break,
                             _ => {
@@ -2009,7 +1941,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                         }
                     }
                     let type_name = type_name_builder.finish(self.arena);
-                    let Ok((color_description, span)) = self.parse_string_literal() else {
+                    let Ok((color_description, span)) = self.parse_string_literal(false) else {
                         break 'color Err(LatexError(
                             span.into(),
                             LatexErrKind::ExpectedArgumentGotEOI,
@@ -2105,7 +2037,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                         }
                     }
                 } else {
-                    let (color_name, span) = self.parse_string_literal()?;
+                    let (color_name, span) = self.parse_string_literal(false)?;
                     let Some(color) = get_color(color_name) else {
                         break 'color Err(LatexError(
                             span,
@@ -2171,7 +2103,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     },
                 })
             }
-            tok @ (Token::Underscore | Token::Circumflex | Token::Prime(_)) => {
+            tok @ (Token::Subscript | Token::Superscript | Token::Prime(_)) => {
                 let bounds = self
                     .get_bounds(Some((tok, span)))?
                     .ensure_no_explicit_limits()?;
@@ -2184,7 +2116,19 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     None => unreachable!(),
                 }
             }
+            // amsmath defines `\colon` as
+            // `\nobreak\mskip2mu\mathpunct{}\nonscript\mkern-\thinmuskip{:}\mskip6muplus1mu\relax`,
+            // which amounts to 2mu before and 6mu after an ordinary `:`, in all styles.
+            Token::Colon => Ok(Node::Operator {
+                op: symbol::COLON.as_op(),
+                attrs: OpAttrs::empty(),
+                roles: OpRoles::ROLE_INFIX,
+                left: Some(MathSpacing::TwoMu),
+                right: Some(MathSpacing::SixMu),
+                size: None,
+            }),
             Token::Dots => {
+                let next_class = self.peek_class_token(parse_as)?;
                 let next_token_is_mathbin_or_mathrel =
                     matches!(next_class, Class::BinaryOp | Class::Relation);
                 self.tokens
@@ -2219,7 +2163,11 @@ impl<'state, 'arena> Parser<'state, 'arena> {
 
                 // Construct node for base op
                 let op = match *base.token() {
-                    Token::Op(op) if matches!(op.category(), OpCategory::H | OpCategory::J) => op,
+                    Token::OperatorWithLimits(op)
+                        if matches!(op.category(), OpCategory::H | OpCategory::J) =>
+                    {
+                        op
+                    }
                     _ => {
                         return Err(Box::new(LatexError(
                             base.span().into(),
@@ -2371,8 +2319,9 @@ impl<'state, 'arena> Parser<'state, 'arena> {
 
                 self.state.style = old_style;
                 self.state.right_boundary_hack = old_boundary_hack;
-                // Re-compute the next class.
-                let next_class = self.peek_class_token(parse_as.in_sequence())?;
+                // The scripts belong to the whole construct and come after its arguments, so
+                // they are parsed here, before the look-ahead (see `parse_token_and_scripts`).
+                let (next_class, scripts) = self.get_next_class(parse_as)?;
 
                 let pad = &const { Node::Space(LatexUnit::Em.length_with_unit(0.4286)) };
                 let label_space = &const { Node::Space(LatexUnit::Em.length_with_unit(3.5)) };
@@ -2418,10 +2367,11 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 };
 
                 let outer_space = &const { Node::Space(LatexUnit::Mu.length_with_unit(5.0)) };
-                Ok(Node::Row {
+                let target = self.commit(Node::Row {
                     nodes: self.arena.push_slice(&[outer_space, center, outer_space]),
                     attrs: RowAttrs::DEFAULT,
-                })
+                });
+                return Ok(Parsed::Node(class, self.wrap_in_scripts(target, scripts)));
             }
             Token::CustomCmd(num_args, token_stream) => {
                 self.count_expansion(span)?;
@@ -2484,7 +2434,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 return Ok(Parsed::Expansion);
             }
             Token::InternalStringLiteral(content) => {
-                if let Some(MathVariant::Transform(tf)) = self.state.transform {
+                if let Some(tf) = self.state.transform.and_then(MathVariant::text_transform) {
                     let mut builder = self.buffer.get_builder();
                     for c in content.chars() {
                         builder.push_superchar(tf.transform_char(c, false));
@@ -2499,6 +2449,322 @@ impl<'state, 'arena> Parser<'state, 'arena> {
             Ok(n) => Ok(Parsed::Node(class, self.commit(n))),
             Err(e) => Err(Box::new(e)),
         }
+    }
+
+    /// Get the class of the next token while skipping bounds.
+    ///
+    /// If a bounds token is found, it is consumed and returned as part of the result.
+    /// The bounds are only collected in a sequence, where the spacing matters.
+    fn get_next_class(&mut self, parse_as: ParseAs) -> ParseResult<(Class, Bounds<'arena>)> {
+        let bounds = if parse_as.in_sequence() {
+            self.get_bounds(None)?.ensure_no_explicit_limits()?
+        } else {
+            Bounds::default()
+        };
+        let next_class = self.peek_class_token(parse_as)?;
+        let next_class = if self.state.right_boundary_hack && matches!(next_class, Class::End) {
+            Class::Default
+        } else {
+            next_class
+        };
+        Ok((next_class, bounds))
+    }
+
+    fn handle_operator(
+        &mut self,
+        operator: Operator,
+        parse_as: ParseAs,
+        prev_class: Class,
+        next_class: Class,
+    ) -> ParseResult<(Class, &'arena Node<'arena>)> {
+        let operator = if matches!(self.state.transform, Some(MathVariant::BoldSymbol)) {
+            bold_operator(operator)
+        } else {
+            operator
+        };
+        // In LaTeX, `\nabla` and `\partial` are ordinary symbols, but semantically, they are
+        // applied to whatever follows them.
+        let ord_roles = if matches!(
+            operator,
+            Operator::Ord(symbol::NABLA)
+                | Operator::ForceOrd(
+                    symbol::MATHEMATICAL_ITALIC_PARTIAL_DIFFERENTIAL
+                        | symbol::MATHEMATICAL_BOLD_NABLA
+                        | symbol::MATHEMATICAL_BOLD_ITALIC_PARTIAL_DIFFERENTIAL
+                )
+        ) {
+            OpRoles::ROLE_PREFIX
+        } else {
+            OpRoles::ROLE_INFIX
+        };
+        let class;
+        let node: Node = match operator {
+            Operator::Rel(relation) => {
+                class = Class::Relation;
+                let attrs = relation_attrs(relation.category());
+                let (left, right) = self.state.relation_spacing(prev_class, next_class, false);
+                Node::Operator {
+                    op: relation.as_op(),
+                    attrs,
+                    roles: OpRoles::ROLE_INFIX,
+                    left,
+                    right,
+                    size: None,
+                }
+            }
+            Operator::Punct(punc) => {
+                class = Class::Punctuation;
+                let (left, right) = self.state.punctuation_spacing(next_class, false);
+                Node::Operator {
+                    op: punc.as_op(),
+                    attrs: OpAttrs::empty(),
+                    // Punctuation separates formulas; it can't be, e.g., the argument of `\sin`.
+                    roles: OpRoles::ROLE_INFIX,
+                    left,
+                    right,
+                    size: None,
+                }
+            }
+            Operator::ForcePunct(op) => {
+                class = Class::Punctuation;
+                let (left, right) = self.state.punctuation_spacing(next_class, true);
+                Node::Operator {
+                    op,
+                    attrs: OpAttrs::empty(),
+                    roles: OpRoles::ROLE_PREFIX | OpRoles::ROLE_INFIX | OpRoles::ROLE_POSTFIX,
+                    left,
+                    right,
+                    size: None,
+                }
+            }
+            Operator::Ord(ord) => 'ord: {
+                class = Class::Default;
+                if matches!(ord, symbol::VERTICAL_LINE)
+                    && let Some(vld) = self.state.vertical_line_def
+                {
+                    let mut attrs = OpAttrs::FORM_INFIX;
+                    // For vertical line, `form="infix"` implies relation spacing, so we can set
+                    // spacing to `None` in order to get relation spacing.
+                    let (stretchy, spacing) = match vld {
+                        VerticalLineDef::OpSpacingStretchy => (true, Some(MathSpacing::ThreeMu)),
+                        VerticalLineDef::RelSpacingStretchy => (true, None),
+                        VerticalLineDef::RelSpacing => (false, None),
+                    };
+                    // `form="infix"` also implies `stretchy="false"`, so we have to explicitly set
+                    // `stretchy="true"` if the vertical line is stretchy.
+                    if stretchy {
+                        attrs |= OpAttrs::STRETCHY_TRUE;
+                    }
+                    break 'ord Node::Operator {
+                        op: ord.as_op(),
+                        attrs,
+                        roles: OpRoles::ROLE_INFIX,
+                        left: spacing,
+                        right: spacing,
+                        size: None,
+                    };
+                }
+                let attrs = if matches!(
+                    ord.category(),
+                    OrdCategory::F
+                        | OrdCategory::G
+                        | OrdCategory::FG
+                        | OrdCategory::FGandForceDefault
+                ) {
+                    // Category F+G operators will stretch in pre- and postfix positions,
+                    // so we explicitly set the stretchy attribute to false to prevent that.
+                    OpAttrs::STRETCHY_FALSE
+                } else {
+                    OpAttrs::empty()
+                };
+                let (left, right) = if matches!(
+                    ord.category(),
+                    OrdCategory::KButUsedToBeB | OrdCategory::FGandForceDefault
+                ) {
+                    // Category B and ForceDefault have non-zero spacing.
+                    // We suppress this by setting the spacing to zero.
+                    (Some(MathSpacing::Zero), Some(MathSpacing::Zero))
+                } else {
+                    (None, None)
+                };
+                Node::Operator {
+                    op: ord.as_op(),
+                    roles: ord_roles,
+                    attrs,
+                    left,
+                    right,
+                    size: None,
+                }
+            }
+            Operator::ForceOrd(op) => {
+                class = Class::Default;
+                Node::Operator {
+                    op,
+                    attrs: OpAttrs::empty(),
+                    roles: ord_roles,
+                    left: Some(MathSpacing::Zero),
+                    right: Some(MathSpacing::Zero),
+                    size: None,
+                }
+            }
+            Operator::Bin(binary_op) => {
+                let spacing = self.state.bin_op_spacing(
+                    parse_as.requires_spacing(),
+                    prev_class,
+                    next_class,
+                    false,
+                );
+                class = if matches!(spacing, Some(MathSpacing::Zero)) {
+                    // If the spacing is zero, this operator behaves like an ordinary symbol in
+                    // terms of spacing.
+                    Class::Default
+                } else {
+                    Class::BinaryOp
+                };
+                Node::Operator {
+                    op: binary_op.as_op(),
+                    attrs: OpAttrs::empty(),
+                    roles: OpRoles::ROLE_INFIX,
+                    left: spacing,
+                    right: spacing,
+                    size: None,
+                }
+            }
+            Operator::ForceBin(op) => {
+                let spacing = self.state.bin_op_spacing(
+                    parse_as.requires_spacing(),
+                    prev_class,
+                    next_class,
+                    true,
+                );
+                class = if matches!(spacing, Some(MathSpacing::Zero)) {
+                    // If the spacing is zero, this operator behaves like an ordinary symbol in
+                    // terms of spacing.
+                    Class::Default
+                } else {
+                    Class::BinaryOp
+                };
+                Node::Operator {
+                    op,
+                    attrs: OpAttrs::empty(),
+                    roles: OpRoles::ROLE_INFIX,
+                    left: spacing,
+                    right: spacing,
+                    size: None,
+                }
+            }
+            Operator::Inner(op) => {
+                class = Class::Inner;
+                let (left, right) = self.state.mathinner_spacing(prev_class, next_class, false);
+                Node::Operator {
+                    op: op.as_op(),
+                    attrs: OpAttrs::empty(),
+                    roles: OpRoles::ROLE_INFIX | OpRoles::ROLE_PREFIX | OpRoles::ROLE_POSTFIX,
+                    left,
+                    right,
+                    size: None,
+                }
+            }
+            Operator::ForceInner(op) => {
+                class = Class::Inner;
+                let (left, right) = self.state.mathinner_spacing(prev_class, next_class, true);
+                Node::Operator {
+                    op,
+                    attrs: OpAttrs::empty(),
+                    roles: OpRoles::empty(),
+                    left,
+                    right,
+                    size: None,
+                }
+            }
+            Operator::ForceRel(op) => {
+                class = Class::Relation;
+                let (left, right) = if parse_as.requires_spacing() {
+                    self.state.relation_spacing(prev_class, next_class, true)
+                } else {
+                    // Don't add spacing if it is ignored anyway.
+                    (None, None)
+                };
+                Node::Operator {
+                    op,
+                    attrs: OpAttrs::empty(),
+                    roles: OpRoles::ROLE_INFIX,
+                    left,
+                    right,
+                    size: None,
+                }
+            }
+            Operator::ForceOpen(op, _) => {
+                class = Class::Open;
+                Node::Operator {
+                    op,
+                    attrs: OpAttrs::FORM_PREFIX,
+                    roles: OpRoles::ROLE_OPEN,
+                    left: Some(MathSpacing::Zero),
+                    right: Some(MathSpacing::Zero),
+                    size: None,
+                }
+            }
+            Operator::ForceClose(op, _) => {
+                class = Class::Close;
+                Node::Operator {
+                    op,
+                    attrs: OpAttrs::FORM_POSTFIX,
+                    roles: OpRoles::ROLE_CLOSE,
+                    left: Some(MathSpacing::Zero),
+                    right: Some(MathSpacing::Zero),
+                    size: None,
+                }
+            }
+            ref tok @ (Operator::Open(paren) | Operator::Close(paren)) => {
+                let open = matches!(tok, Operator::Open(_));
+                if open {
+                    class = Class::Open;
+                } else {
+                    class = Class::Default;
+                }
+                let mut attrs = if matches!(
+                    paren.category(),
+                    OrdCategory::FG | OrdCategory::FGandForceDefault | OrdCategory::DE
+                ) {
+                    // For these categories of symbol, both prefix and postfix forms exist, so we
+                    // explicitly set the form attributes based on the token type (Open vs Close).
+                    // For `FGandForceDefault`, the form attribute also affects spacing.
+                    if open {
+                        OpAttrs::FORM_PREFIX
+                    } else {
+                        OpAttrs::FORM_POSTFIX
+                    }
+                } else {
+                    OpAttrs::empty()
+                };
+                if matches!(
+                    paren.category(),
+                    OrdCategory::F
+                        | OrdCategory::G
+                        | OrdCategory::FG
+                        | OrdCategory::FGandForceDefault
+                ) {
+                    // Symbols from these categories are automatically stretchy,
+                    // so we have to explicitly disable that here.
+                    attrs |= OpAttrs::STRETCHY_FALSE;
+                }
+                let roles = if open {
+                    OpRoles::ROLE_OPEN
+                } else {
+                    OpRoles::ROLE_CLOSE
+                };
+                Node::Operator {
+                    op: paren.as_op(),
+                    attrs,
+                    roles,
+                    left: None,
+                    right: None,
+                    size: None,
+                }
+            }
+        };
+        Ok((class, self.commit(node)))
     }
 
     /// Parse a `\newcommand` definition and register the new command.
@@ -2766,7 +3032,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         // lexer, whereas it arrives bare from the body of a custom command.
         if matches!(
             self.tokens.peek().token().unwrap_math_ref(),
-            Token::Relation(symbol::EQUALS_SIGN)
+            Token::Operator(Operator::Rel(symbol::EQUALS_SIGN))
         ) {
             self.next_token()?;
         }
@@ -2825,7 +3091,9 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         for arg_num in 0..num_args {
             // The tokens keep the names they came from, so that an argument which is
             // substituted into a `\newcommand` can be recorded by name like any other token.
-            let queued = self.tokens.next_keeping_name()?;
+            // `MathOrTextMode` is not unwrapped, because the argument may end up in text mode
+            // or in a string literal, just like the tokens of an argument in braces.
+            let queued = self.tokens.next_non_whitespace_keeping_name()?;
             match queued.token() {
                 Token::GroupBegin => {
                     self.tokens
@@ -2849,7 +3117,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
     #[inline]
     fn parse_next(&mut self, parse_as: ParseAs) -> ParseResult<&'arena Node<'arena>> {
         let token = self.next_token();
-        self.parse_token(token, parse_as, Class::Default)
+        self.parse_token(token, parse_as, parse_as.initial_prev_class())
             .map(|(_, node)| node)
     }
 
@@ -2864,7 +3132,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
     ) -> ParseResult<BoundsWithLimits<'arena>> {
         core::debug_assert_matches!(
             first,
-            Some((Token::Underscore | Token::Circumflex | Token::Prime(_), _)) | None
+            Some((Token::Subscript | Token::Superscript | Token::Prime(_), _)) | None
         );
 
         let mut ret: BoundsWithLimits = BoundsWithLimits::default();
@@ -2881,7 +3149,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
             let next_token = next_token.unwrap_math_ref();
             if matches!(
                 next_token,
-                Token::Underscore | Token::Circumflex | Token::Prime(_) | Token::Limits(_)
+                Token::Subscript | Token::Superscript | Token::Prime(_) | Token::Limits(_)
             ) {
                 let token = *next_token;
                 // consume the token we're currently looking at
@@ -2890,9 +3158,9 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 }
                 // parse it into a bound
                 let (bound_starter_kind, bound_to_replace) = match token {
-                    Token::Circumflex => (BoundStarterKind::Circumflex, &mut ret.bounds.1),
+                    Token::Superscript => (BoundStarterKind::Circumflex, &mut ret.bounds.1),
                     Token::Prime(kind) => (BoundStarterKind::Prime(kind), &mut ret.bounds.1),
-                    Token::Underscore => (BoundStarterKind::Underscore, &mut ret.bounds.0),
+                    Token::Subscript => (BoundStarterKind::Underscore, &mut ret.bounds.0),
                     Token::Limits(kind) => {
                         ret.limits_span = Some((kind, next_span));
                         continue;
@@ -2989,7 +3257,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                             primes.push((new_kind.direction(), new_kind.count()));
                         }
                     }
-                    Token::Circumflex => break true,
+                    Token::Superscript => break true,
                     _ => break false,
                 }
 
@@ -3054,7 +3322,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         if !matches!(kind, BoundStarterKind::Prime(_)) {
             let next = self.tokens.next()?;
             match next.token() {
-                Token::Underscore | Token::Circumflex | Token::Prime(_) => {
+                Token::Subscript | Token::Superscript | Token::Prime(_) => {
                     return Err(Box::new(LatexError(
                         next.span().into(),
                         LatexErrKind::BoundFollowedByBound,
@@ -3107,17 +3375,9 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         if !parse_as.in_sequence() {
             return Ok(fenced(self.arena, content, options));
         }
-        // The spacing has to go outside of any sub- or superscripts,
-        // so we collect them here.
-        let bounds = self.get_bounds(None)?.ensure_no_explicit_limits()?;
-        // Compute the spacing after getting the bounds, so that we don't
-        // consider tokens that are part of the bounds for spacing calculations.
-        let next_class = self.peek_class_token(true)?;
-        let next_class = if self.state.right_boundary_hack && matches!(next_class, Class::End) {
-            Class::Default
-        } else {
-            next_class
-        };
+        // The spacing has to go outside of any sub- or superscripts, so we collect them
+        // before looking at the next class.
+        let (next_class, bounds) = self.get_next_class(parse_as)?;
         let (left, right) = self.state.mathinner_spacing(prev_class, next_class, true);
         // The delimiters have zero spacing by default, so we only need to set non-zero
         // spacing explicitly.
@@ -3189,13 +3449,14 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         explicit: bool,
     ) -> ParseResult<(Option<MathSpacing>, Option<MathSpacing>)> {
         if matches!(parse_as, ParseAs::Arg) {
-            // A lone argument like in `\mathrm\sin` has no neighbors to be spaced from.
+            // A lone argument like in `\frac\sin2` has no neighbors to be spaced from.
+            // (An `ArgWithSpace` gets its zero spacing from the classes below instead.)
             let spacing = explicit.then_some(MathSpacing::Zero);
             return Ok((spacing, spacing));
         }
         // We re-determine the next class here, because the next token may have changed
         // because we discarded bounds tokens.
-        let next_class = self.peek_class_token(parse_as.in_sequence())?;
+        let next_class = self.peek_class_token(parse_as)?;
         Ok((
             if matches!(
                 prev_class,
@@ -3242,22 +3503,23 @@ impl<'state, 'arena> Parser<'state, 'arena> {
 
         // Loop until we find a non-letter token.
         while let tok = self.tokens.peek().token()
-            && matches!(
-                tok,
-                Token::Letter(_, _) | Token::UprightLetter(_) | Token::Digit(_)
-            )
-        {
-            if matches!(tok, Token::Digit(_)) && matches!(tf, MathVariant::Normal) {
+            && match tok {
+                Token::Letter(_, _) | Token::UprightLetter(_, _) => true,
+                // Symbols like `\alpha` are only affected by some variants. If they are not
+                // affected, they have to be in their own `<mi>`, so that they're still italic.
+                Token::Symbol(_, _) => tf.applies_to_all_symbols(),
                 // Don't collect digits in normal math variant.
-                break;
+                Token::Digit(_) => !matches!(tf, MathVariant::Normal),
+                _ => false,
             }
+        {
             let ch: SuperChar = match *tok {
-                Token::Letter(ch, _) | Token::UprightLetter(ch) => ch,
-                Token::Digit(ch) => ch.into(),
+                Token::Letter(ch, _) | Token::UprightLetter(ch, _) | Token::Digit(ch) => ch.into(),
+                Token::Symbol(ch, _) => ch,
                 _ => unreachable!(),
             };
-            let is_upright = matches!(tok, Token::UprightLetter(_));
-            let c = if let MathVariant::Transform(tf) = tf {
+            let is_upright = matches!(tok, Token::UprightLetter(_, _));
+            let c = if let Some(tf) = tf.text_transform() {
                 tf.transform(ch, is_upright)
             } else {
                 ch
@@ -3351,8 +3613,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                 self.tokens.peek_any_token()
             };
             let peek_span = tokloc.span();
-            let unit_char = if let Token::Letter(ch, _) = tokloc.token()
-                && let Some(c) = ch.try_as_char()
+            let unit_char = if let &Token::Letter(c, _) = tokloc.token()
                 && c.is_ascii_alphabetic()
             {
                 Some(c)
@@ -3405,8 +3666,51 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         Ok(Node::Space(latex_unit.length_with_unit(value)))
     }
 
+    /// Turn a snippet from [`Self::extract_text`] into a text node (or a hyperlink, for `\url`
+    /// and `\href`),
+    /// shifted vertically if the snippet has a vertical offset.
+    fn text_snippet_to_node(
+        &mut self,
+        TextSnippet(text_style, text_size, text_voffset, text, href): TextSnippet<'arena>,
+    ) -> &'arena Node<'arena> {
+        let text_node = if let Some(href) = href {
+            Node::AHref(self.arena.alloc_ahref(AHref {
+                href,
+                text,
+                text_style,
+                text_size,
+            }))
+        } else {
+            Node::Text {
+                text_style,
+                text_size,
+                text,
+            }
+        };
+        let voffset = text_voffset
+            .filter(|voffset| *voffset != LengthSet::zero())
+            .map(|tv| self.arena.alloc_length_set(tv));
+        self.commit(if voffset.is_some() {
+            Node::Padded {
+                node: self.commit(text_node),
+                width_0: false,
+                height_0: false,
+                left: None,
+                right: None,
+                voffset,
+            }
+        } else {
+            text_node
+        })
+    }
+
+    /// Parse an argument consisting only of (limited) ASCII characters into a string.
+    ///
+    /// If `url` is `true`, the escaped characters `\%` and `\#` are also accepted and
+    /// turned into `%` and `#`, and spaces are ignored, as in the argument of `\url`.
     pub(super) fn parse_string_literal(
         &mut self,
+        url: bool,
     ) -> Result<(&'arena str, Range<usize>), Box<LatexError>> {
         let (tokens, span) = match self.tokens.read_argument(true)? {
             MacroArgument::Group(tokens, span) => (tokens, span),
@@ -3424,7 +3728,16 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         // been expanded, arguments and all.
         for tokspan in tokens {
             let (tok, span) = tokspan.into_parts();
-            let Some(ch) = recover_limited_ascii(tok) else {
+            let ch = match tok {
+                Token::Letter(
+                    ch @ (symbol::PERCENT_SIGN | symbol::NUMBER_SIGN),
+                    Mode::MathOrText,
+                ) if url => Some(ch),
+                // Like the `url` package, we ignore spaces in URLs.
+                Token::Whitespace if url => continue,
+                tok => recover_limited_ascii(tok),
+            };
+            let Some(ch) = ch else {
                 return Err(Box::new(LatexError(
                     span.into(),
                     LatexErrKind::ExpectedAscii,
@@ -3435,9 +3748,14 @@ impl<'state, 'arena> Parser<'state, 'arena> {
         Ok((builder.finish(self.arena), span))
     }
 
-    fn peek_class_token(&mut self, in_sequence: bool) -> ParseResult<Class> {
-        if !in_sequence {
-            return Ok(Class::Default);
+    fn peek_class_token(&mut self, parse_as: ParseAs) -> ParseResult<Class> {
+        match parse_as {
+            ParseAs::Sequence | ParseAs::ContinueSequence => {}
+            // The spacing is ignored anyway.
+            ParseAs::Arg => return Ok(Class::Default),
+            // The argument is a math list of its own, which ends after this one token,
+            // no matter what follows the argument.
+            ParseAs::ArgWithSpace => return Ok(Class::End),
         }
         let (token_idx, class) = self.tokens.peek_class_token()?;
         if let Some(vld) = self.state.vertical_line_def
@@ -3446,7 +3764,7 @@ impl<'state, 'arena> Parser<'state, 'arena> {
                     .get_token_by_index(token_idx)
                     .map(TokSpan::token),
                 Some(Token::MathOrTextMode(
-                    Token::Ord(symbol::VERTICAL_LINE),
+                    Token::Operator(Operator::Ord(symbol::VERTICAL_LINE)),
                     '|'
                 ))
             )
@@ -3498,13 +3816,12 @@ impl ParserState<'_> {
 
     fn bin_op_spacing(
         &self,
-        in_sequence: bool,
+        requires_spacing: bool,
         prev_class: Class,
         next_class: Class,
         force: bool,
     ) -> Option<MathSpacing> {
-        if !in_sequence {
-            // Don't add spacing if we are in an argument.
+        if !requires_spacing {
             None
         } else if matches!(
             prev_class,
@@ -3616,11 +3933,16 @@ fn extract_delimiter(tok: TokSpan, location: DelimiterModifier) -> ParseResult<S
     const SQ_R_BRACKET: StretchableOp =
         StretchableOp::from_ord(symbol::RIGHT_SQUARE_BRACKET).unwrap();
     let delim = match tok {
-        Token::Ord(op) | Token::Open(op) | Token::Close(op) => StretchableOp::from_ord(op),
-        Token::Relation(rel) => StretchableOp::from_rel(rel),
-        Token::ForceOpen(op, stretch) | Token::ForceClose(op, stretch) => {
-            StretchableOp::from_force_stretchy(op, stretch)
-        }
+        Token::Operator(operator) => match operator {
+            Operator::Ord(op) | Operator::Open(op) | Operator::Close(op) => {
+                StretchableOp::from_ord(op)
+            }
+            Operator::Rel(rel) => StretchableOp::from_rel(rel),
+            Operator::ForceOpen(op, stretch) | Operator::ForceClose(op, stretch) => {
+                StretchableOp::from_force_stretchy(op, stretch)
+            }
+            _ => None,
+        },
         Token::SquareBracketOpen => Some(SQ_L_BRACKET),
         Token::SquareBracketClose => Some(SQ_R_BRACKET),
         _ => None,
@@ -3632,6 +3954,19 @@ fn extract_delimiter(tok: TokSpan, location: DelimiterModifier) -> ParseResult<S
         )));
     };
     Ok(delim)
+}
+
+/// The bold form which `\boldsymbol` gives to an operator, if Unicode has one.
+///
+/// The bold forms aren't in the operator dictionary, so they are forced to have no spacing.
+const fn bold_operator(operator: Operator) -> Operator {
+    match operator {
+        Operator::Ord(symbol::NABLA) => Operator::ForceOrd(symbol::MATHEMATICAL_BOLD_NABLA),
+        Operator::ForceOrd(symbol::MATHEMATICAL_ITALIC_PARTIAL_DIFFERENTIAL) => {
+            Operator::ForceOrd(symbol::MATHEMATICAL_BOLD_ITALIC_PARTIAL_DIFFERENTIAL)
+        }
+        _ => operator,
+    }
 }
 
 fn relation_attrs(rel_category: symbol::RelCategory) -> OpAttrs {
@@ -3753,6 +4088,10 @@ mod tests {
             ("frac_with_subscript", r"\frac12_x"),
             ("integral_with_reversed_limits", r"\int\limits^1_0 dx"),
             ("matrix", r"\begin{pmatrix} x \\ y \end{pmatrix}"),
+            (
+                "matrix_incomplete_row",
+                r"\begin{matrix} 1 & 2 \\ \hline 3 \\ \end{matrix}",
+            ),
             ("number_with_dot", r"3.14"),
             ("number_with_dot_at_end", r"3.14."),
             ("number_with_two_inner_dots", r"3..14"),
@@ -3807,12 +4146,26 @@ mod tests {
             ("phantom_full", r"\phantom{a}"),
             ("mathstrut", r"\mathstrut"),
         ];
+        // The display environments make up a whole equation, so they are only allowed in
+        // block equations.
+        let block_problems = [(
+            "align_numbered",
+            r"\begin{align} a \\ b \tag{x} \end{align}",
+        )];
+        let problems = problems
+            .into_iter()
+            .map(|problem| (problem, MathDisplay::Inline))
+            .chain(
+                block_problems
+                    .into_iter()
+                    .map(|problem| (problem, MathDisplay::Block)),
+            );
         let parser_cfg = crate::ParserConfig::default();
-        for (name, problem) in problems.into_iter() {
+        for ((name, problem), display) in problems {
             let arena = Arena::new();
             let mut state = GlobalState::default();
             let l = Lexer::new(problem);
-            let mut p = Parser::new(l, &arena, &parser_cfg, &mut state, Style::Text).unwrap();
+            let mut p = Parser::new(l, &arena, &parser_cfg, &mut state, display).unwrap();
             let ast = p.parse().expect("Parsing failed");
             assert_ron_snapshot!(name, &ast, problem);
         }
@@ -3833,7 +4186,7 @@ mod tests {
                 &[
                     Text(None),
                     GroupBegin,
-                    const { Letter(SuperChar::from_char('a'), Mode::MathOrText) },
+                    const { Letter('a', Mode::MathOrText) },
                     InternalStringLiteral("hi"),
                     GroupEnd,
                 ],
@@ -3851,7 +4204,8 @@ mod tests {
             let arena = Arena::new();
             let mut state = GlobalState::default();
             let l = Lexer::new("");
-            let mut p = Parser::new(l, &arena, &parser_cfg, &mut state, Style::Text).unwrap();
+            let mut p =
+                Parser::new(l, &arena, &parser_cfg, &mut state, MathDisplay::Inline).unwrap();
             p.tokens.queue_in_front(problem);
             let ast = p.parse().expect("Parsing failed");
             let problem = format!("{:?}", problem);
@@ -3868,10 +4222,29 @@ mod tests {
         let parser_cfg = crate::ParserConfig::default();
         let mut state = GlobalState::default();
         let l = Lexer::new(&input);
-        let mut p = Parser::new(l, &arena, &parser_cfg, &mut state, Style::Text).unwrap();
+        let mut p = Parser::new(l, &arena, &parser_cfg, &mut state, MathDisplay::Inline).unwrap();
         let parsed = p
-            .parse_string_literal()
+            .parse_string_literal(false)
             .unwrap_or_else(|e| panic!("failed with error '{}'", e));
         assert_eq!(parsed.0, literal);
+    }
+
+    #[test]
+    fn url_string_literal_test() {
+        let parse = |input: &str, url: bool| {
+            let arena = Arena::new();
+            let parser_cfg = crate::ParserConfig::default();
+            let mut state = GlobalState::default();
+            let l = Lexer::new(input);
+            let mut p =
+                Parser::new(l, &arena, &parser_cfg, &mut state, MathDisplay::Inline).unwrap();
+            p.parse_string_literal(url).map(|(s, _)| s.to_owned()).ok()
+        };
+        let input = r"{https://example.com/a\%20b ?c=d&e_f~g\#frag }";
+        assert_eq!(
+            parse(input, true).as_deref(),
+            Some("https://example.com/a%20b?c=d&e_f~g#frag")
+        );
+        assert_eq!(parse(input, false), None);
     }
 }
