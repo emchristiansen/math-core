@@ -22,7 +22,7 @@ A Node.js library for converting LaTeX math expressions to MathML Core.
 npm i math-core
 ```
 
-> **Note:** This package is for Node.js (and compatible runtimes like Bun) only. It cannot be used in the browser, because it uses `readFileSync` from `node:fs` to load the underlying WASM module.
+> **Note:** This package is for Node.js (and compatible runtimes like Bun) only. It cannot be used in the browser, because it uses `readFileSync` from `node:fs` to load the underlying WASM module. For the browser and for bundled applications, use [`math-core-web-interactive`](https://www.npmjs.com/package/math-core-web-interactive).
 
 ## Quick Start
 
@@ -218,7 +218,7 @@ Error thrown when LaTeX parsing or conversion fails.
 | `context` | `string \| undefined` | The relevant LaTeX source. |
 | `start` | `number` | Start offset of the error in the source. |
 | `end` | `number` | End offset of the error in the source. |
-| `index` | `number \| undefined` | Index of the failing snippet; only set by `convert_all`. |
+| `index` | `number \| undefined` | Index of the failing snippet, set by `convert_all`; or, if a macro in the `macros` option cannot be parsed, the index of that macro in the map. |
 
 ## Why MathML Core?
 

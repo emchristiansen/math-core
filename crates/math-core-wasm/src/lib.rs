@@ -34,8 +34,9 @@ pub struct LatexError {
     label: JsValue,
     pub start: u32,
     pub end: u32,
-    /// The index of the snippet that caused the error; only set by `convert_all` and by
-    /// `InteractiveDocument`.
+    /// The index of the snippet that caused the error, set by `convert_all` and by
+    /// `InteractiveDocument`; or, for an error in a macro of the options, the index of that macro
+    /// in the `macros` map, in the order of the map.
     pub index: Option<u32>,
     context: Option<JsValue>,
     report: Option<JsValue>,
@@ -81,6 +82,7 @@ fn error_report(_error: &CoreLatexError, _source_name: &str, _input: &str) -> Op
     None
 }
 
+#[cfg(any(feature = "local-conversions", feature = "all-conversions"))]
 #[wasm_bindgen]
 pub struct LatexToMathML {
     inner: math_core::LatexToMathML,
@@ -281,7 +283,7 @@ impl ParsedOptions {
 
 /// Build the error which is thrown on the JavaScript side for a macro from the options which
 /// could not be parsed.
-fn macro_error((e, _, context): math_core::MacroParseError) -> LatexError {
+fn macro_error((e, idx, context): math_core::MacroParseError) -> LatexError {
     let start = byte_offset_to_utf16_offset(&context, e.0.start) as u32;
     let end = byte_offset_to_utf16_offset(&context, e.0.end) as u32;
     LatexError {
@@ -289,12 +291,13 @@ fn macro_error((e, _, context): math_core::MacroParseError) -> LatexError {
         label: JsValue::from_str(e.label()),
         start,
         end,
-        index: None,
+        index: Some(idx as u32),
         context: Some(JsValue::from_str(&context)),
         report: error_report(&e, "macro", &context),
     }
 }
 
+#[cfg(any(feature = "local-conversions", feature = "all-conversions"))]
 #[wasm_bindgen]
 impl LatexToMathML {
     #[wasm_bindgen(constructor)]
@@ -311,6 +314,7 @@ impl LatexToMathML {
         })
     }
 
+    #[cfg(feature = "local-conversions")]
     #[wasm_bindgen(unchecked_return_type = "string")]
     pub fn convert_with_local_state(
         &self,
